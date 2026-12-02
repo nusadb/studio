@@ -139,7 +139,7 @@ fn card(s: &ColumnStats) -> ProfileCard {
             if dims.0 == dims.1 {
                 dims.0.to_string()
             } else {
-                format!("{} – {}", dims.0, dims.1)
+                format!("{} to {}", dims.0, dims.1)
             },
         ));
     }
@@ -166,7 +166,7 @@ fn card(s: &ColumnStats) -> ProfileCard {
         stats.push(property("Avg length", v.as_str()));
     }
     if let Some((a, b)) = s.length_range {
-        stats.push(property("Length", format!("{a} – {b}")));
+        stats.push(property("Length", format!("{a} to {b}")));
     }
     if let Some(n) = s.empties.filter(|n| *n > 0) {
         stats.push(property("Empty text", group(n)));
@@ -210,7 +210,7 @@ fn card(s: &ColumnStats) -> ProfileCard {
         .histogram
         .iter()
         .map(|(lo, hi, n)| ProfileBar {
-            label: format!("{} – {}", crate::chart::fmt(*lo), crate::chart::fmt(*hi)).into(),
+            label: format!("{} to {}", crate::chart::fmt(*lo), crate::chart::fmt(*hi)).into(),
             value: group(*n).into(),
             share: (*n as f64 / hist_max as f64) as f32,
         })
@@ -554,7 +554,7 @@ impl Controller {
                         };
                         CorrCell {
                             text: v
-                                .map_or_else(|| "–".to_owned(), |v| format!("{v:.2}"))
+                                .map_or_else(|| "n/a".to_owned(), |v| format!("{v:.2}"))
                                 .into(),
                             value: v.unwrap_or(0.0) as f32,
                             valid: v.is_some(),
@@ -854,11 +854,11 @@ impl Controller {
                         )
                     }
                     .into(),
-                    norm: c.norm.clone().unwrap_or_else(|| "–".to_owned()).into(),
+                    norm: c.norm.clone().unwrap_or_else(|| "n/a".to_owned()).into(),
                     detail: {
                         let mut parts = Vec::new();
                         if let Some((a, b)) = &c.norm_range {
-                            parts.push(format!("norm {a} – {b}"));
+                            parts.push(format!("norm {a} to {b}"));
                         }
                         if c.non_null > 0 {
                             parts.push(if c.unit == c.non_null {
@@ -1030,7 +1030,7 @@ impl Controller {
                 k,
             ),
             (Some(_), None) if !text.is_empty() => {
-                store.set_error("Hybrid search needs a single-column primary key.".into());
+                store.set_error("Hybrid search needs a primary key of one column.".into());
                 return;
             },
             _ => select.clone(),
@@ -1619,6 +1619,7 @@ impl Controller {
                 } else {
                     0
                 },
+                r: 0.0,
             })
             .collect();
         store.set_map_points(ModelRc::new(VecModel::from(points)));

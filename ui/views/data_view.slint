@@ -2,7 +2,7 @@ import { Select } from "../components/select.slint";
 import { ProfileView } from "profile_view.slint";
 import { VectorView } from "vector_view.slint";
 import { ProfileStore, VectorStore, SelectionStore } from "../stores.slint";
-import { Theme, Metrics } from "../theme.slint";
+import { Theme, Metrics, CellPreview } from "../theme.slint";
 import { GridColumn, GridRow, DetailTab, DetailSection } from "../models.slint";
 import { ObjectDetail } from "object_detail.slint";
 import { Icon } from "../components/icon.slint";
@@ -30,6 +30,7 @@ export component DataView inherits Rectangle {
     in property <bool> loading;
     in property <string> error;
     in-out property <string> filter;
+    in property <[bool]> fk-columns;
     in-out property <int> selected-row: -1;
     in-out property <int> selected-col: -1;
     in property <bool> cell-open;
@@ -224,7 +225,7 @@ export component DataView inherits Rectangle {
 
                     AppButton {
                         icon: "copy";
-                        tooltip: "Copy the selected row (tab-separated)";
+                        tooltip: "Copy the selected row, separated by tabs";
                         variant: "ghost";
                         size: "sm";
                         enabled: root.selected-row >= 0;
@@ -588,6 +589,7 @@ export component DataView inherits Rectangle {
         }
 
         grid := ResultGrid {
+            fk-columns: root.fk-columns;
             focus-request: root.grid-focus-request;
             changed r1 => {
                 root.block-r1 = self.r1;
@@ -739,8 +741,8 @@ export component DataView inherits Rectangle {
 
         viewer := CellViewer {
             visible: root.cell-open;
-            min-height: root.cell-open ? (root.editable ? 132px : 100px) : 0px;
-            max-height: root.cell-open ? (root.editable ? 132px : 100px) : 0px;
+            min-height: root.cell-open ? (CellPreview.binary ? 220px : root.editable ? 132px : 100px) : 0px;
+            max-height: root.cell-open ? (CellPreview.binary ? 220px : root.editable ? 132px : 100px) : 0px;
             column: root.cell-column;
             kind: root.cell-kind;
             row-number: root.first-row + root.selected-row;

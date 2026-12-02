@@ -13,7 +13,9 @@ description = "NusaDB Studio — native desktop database management GUI (Rust + 
 publish = false
 
 [dependencies]
-slint = "1"
+# `unstable-winit-030`: the window is centred on the screen before it first appears
+# (`window_place.rs`).
+slint = { version = "1", features = ["unstable-winit-030"] }
 # The published Rust driver for the Nusa Wire Protocol (crates.io, repo nusadb/rust). Studio
 # uses its Tokio API, over TLS when a server asks for it.
 nusadb = { version = "0.1.2", features = ["async-tls"] }
@@ -30,6 +32,8 @@ rust_xlsxwriter = { version = "0.104", default-features = false }
 # Passwords the user asks to remember go to the OS keychain: Keychain on macOS, Credential
 # Manager on Windows, Secret Service (GNOME Keyring, KWallet) on Linux — never to servers.json.
 keyring = { version = "3.6", features = ["apple-native", "windows-native", "async-secret-service", "crypto-rust", "tokio"] }
+# Excel and OpenDocument imports: a pure-Rust reader for .xlsx, .xlsm, .xls and .ods.
+calamine = "0.38"
 
 [build-dependencies]
 slint-build = "1"

@@ -20,7 +20,9 @@ pub struct Risk {
 pub fn assess(statements: &[String], production: bool) -> Option<Risk> {
     let mut reasons = Vec::new();
     for sql in statements {
-        let words = keywords(sql);
+        let raw = bare_words(sql);
+        let words: Vec<String> = raw.iter().map(|w| w.to_uppercase()).collect();
+        let headline = |words: &[String]| named(words, &raw);
         let first = words.first().map_or("", String::as_str);
         let has = |w: &str| words.iter().any(|x| x == w);
         let reason = match first {
@@ -112,8 +114,45 @@ fn headline(words: &[String]) -> String {
         .join(" ")
 }
 
-/// Upper-cased bare words of `sql`, skipping literals, quoted identifiers and comments.
-fn keywords(sql: &str) -> Vec<String> {
+/// The short label with the object it touches, as written: `DROP TABLE demo_sales`,
+/// `DELETE FROM orders`. Without a readable name (a quoted one), just the label.
+fn named(words: &[String], raw: &[String]) -> String {
+    let label = headline(words);
+    let at = |w: &str| words.iter().position(|x| x == w);
+    let mut index = match words.first().map(String::as_str) {
+        Some("DROP" | "TRUNCATE") if words.get(1).is_some_and(|w| w != "IF") => Some(2),
+        Some("ALTER") => Some(2),
+        Some("DELETE") => at("FROM").map(|i| i + 1),
+        Some("UPDATE") => Some(1),
+        _ => None,
+    };
+    if matches!(words.first().map(String::as_str), Some("TRUNCATE"))
+        && words.get(1).map(String::as_str) != Some("TABLE")
+    {
+        index = Some(1);
+    }
+    if let Some(i) = index
+        && words.get(i).map(String::as_str) == Some("IF")
+    {
+        // IF EXISTS
+        index = Some(i + 2);
+    }
+    let name = index.and_then(|i| raw.get(i)).filter(|w| {
+        !matches!(
+            w.to_uppercase().as_str(),
+            "CASCADE" | "RESTRICT" | "WHERE" | "SET" | "ONLY" | "DROP" | "ADD" | "ALTER"
+        )
+    });
+    match (name, index) {
+        // The words before the name are the label: `DROP TABLE IF EXISTS`, `TRUNCATE`.
+        (Some(name), Some(i)) => format!("{} {name}", words[..i].join(" ")),
+        _ => label,
+    }
+}
+
+/// Bare words of `sql` as written (a dotted name stays one word), skipping literals, quoted
+/// identifiers and comments.
+fn bare_words(sql: &str) -> Vec<String> {
     let chars: Vec<char> = sql.chars().collect();
     let mut words = Vec::new();
     let mut i = 0;
@@ -144,10 +183,17 @@ fn keywords(sql: &str) -> Vec<String> {
             i += 2;
         } else if c.is_alphabetic() || c == '_' {
             let start = i;
-            while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
+            while i < chars.len()
+                && (chars[i].is_alphanumeric()
+                    || chars[i] == '_'
+                    || (chars[i] == '.'
+                        && chars
+                            .get(i + 1)
+                            .is_some_and(|n| n.is_alphabetic() || *n == '_')))
+            {
                 i += 1;
             }
-            words.push(chars[start..i].iter().collect::<String>().to_uppercase());
+            words.push(chars[start..i].iter().collect::<String>());
         } else {
             i += 1;
         }
@@ -174,6 +220,19 @@ mod tests {
         assert!(check("update orders set note = null", false).is_some());
         assert!(check("ALTER TABLE orders DROP COLUMN note", false).is_some());
         assert!(check("ALTER TABLE orders DROP CONSTRAINT orders_pkey", false).is_some());
+    }
+
+    #[test]
+    fn reasons_name_the_object() {
+        let r = check("DROP TABLE IF EXISTS public.demo_sales", false).unwrap_or_default();
+        assert_eq!(
+            r[0],
+            "DROP TABLE IF EXISTS public.demo_sales: removes it and every row in it"
+        );
+        let r = check("delete from orders", false).unwrap_or_default();
+        assert_eq!(r[0], "DELETE FROM orders with no WHERE: deletes every row");
+        let r = check("TRUNCATE logs", false).unwrap_or_default();
+        assert_eq!(r[0], "TRUNCATE logs: deletes every row");
     }
 
     #[test]
@@ -226,7 +285,7 @@ mod tests {
         let reasons = check("delete from orders", false).unwrap();
         assert_eq!(
             reasons,
-            vec!["DELETE FROM with no WHERE: deletes every row"]
+            vec!["DELETE FROM orders with no WHERE: deletes every row"]
         );
     }
 }

@@ -41,6 +41,103 @@ pub struct IndexSpec {
     pub original: Option<String>,
 }
 
+/// A foreign key as the designer edits it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ForeignKeySpec {
+    pub name: String,
+    /// Columns of this table, as typed: `customer_id` or `a, b`.
+    pub columns: String,
+    /// The table it points at, optionally `schema.table`.
+    pub ref_table: String,
+    /// The columns there, as typed.
+    pub ref_columns: String,
+    /// `NO ACTION`, `CASCADE`, `SET NULL`, `SET DEFAULT` or `RESTRICT`.
+    pub on_delete: String,
+    pub on_update: String,
+    /// The constraint's name when the table was loaded; `None` for one added here.
+    pub original: Option<String>,
+}
+
+/// The rules a foreign key can follow when the row it points at goes or changes.
+pub const FK_RULES: [&str; 5] = [
+    "NO ACTION",
+    "CASCADE",
+    "SET NULL",
+    "SET DEFAULT",
+    "RESTRICT",
+];
+
+impl ForeignKeySpec {
+    /// `CONSTRAINT name FOREIGN KEY (…) REFERENCES t (…) [ON DELETE …] [ON UPDATE …]`
+    fn clause(&self) -> String {
+        let cols = |list: &str| {
+            list.split(',')
+                .map(|c| quote_ident(&ident(c)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let table = match self.ref_table.trim().split_once('.') {
+            Some((schema, t)) => {
+                format!("{}.{}", quote_ident(&ident(schema)), quote_ident(&ident(t)))
+            },
+            None => quote_ident(&ident(&self.ref_table)),
+        };
+        let mut out = format!(
+            "CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {table} ({})",
+            quote_ident(&ident(&self.name)),
+            cols(&self.columns),
+            cols(&self.ref_columns)
+        );
+        for (what, rule) in [("DELETE", &self.on_delete), ("UPDATE", &self.on_update)] {
+            let rule = rule.trim().to_uppercase();
+            if !rule.is_empty() && rule != "NO ACTION" {
+                out.push_str(&format!(" ON {what} {rule}"));
+            }
+        }
+        out
+    }
+
+    fn check(&self) -> Result<(), String> {
+        let n = |list: &str| list.split(',').filter(|c| !c.trim().is_empty()).count();
+        if !valid_ident(&ident(&self.name)) {
+            return Err(format!("Foreign key \"{}\" needs a plain name.", self.name));
+        }
+        if n(&self.columns) == 0 || self.ref_table.trim().is_empty() || n(&self.ref_columns) == 0 {
+            return Err(format!(
+                "Foreign key {} needs its columns, the table it points at and the columns there.",
+                self.name
+            ));
+        }
+        if n(&self.columns) != n(&self.ref_columns) {
+            return Err(format!(
+                "Foreign key {} has {} column(s) here and {} there.",
+                self.name,
+                n(&self.columns),
+                n(&self.ref_columns)
+            ));
+        }
+        for rule in [&self.on_delete, &self.on_update] {
+            if !rule.trim().is_empty() && !FK_RULES.contains(&rule.trim().to_uppercase().as_str()) {
+                return Err(format!(
+                    "Foreign key {} has an unknown rule {rule}.",
+                    self.name
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Whether `sql` drops a constraint that a later statement in `all` adds back by name.
+pub fn readded(sql: &str, all: &[String]) -> bool {
+    let Some((_, name)) = sql.split_once(" DROP CONSTRAINT ") else {
+        return false;
+    };
+    let name = name.trim().trim_end_matches(';').trim();
+    let add = format!("ADD CONSTRAINT {name} ");
+    all.iter().any(|other| other.contains(&add))
+}
+
 /// A table as the designer edits it.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TableSpec {
@@ -50,6 +147,7 @@ pub struct TableSpec {
     /// Name of the loaded primary-key constraint, so a key change can drop it.
     pub primary_key_name: Option<String>,
     pub indexes: Vec<IndexSpec>,
+    pub foreign_keys: Vec<ForeignKeySpec>,
 }
 
 /// A name as NusaDB stores an unquoted identifier: trimmed and lower-cased.
@@ -179,6 +277,10 @@ pub fn create_sql(spec: &TableSpec) -> Result<String, String> {
         let cols: Vec<String> = key.iter().map(|k| quote_ident(k)).collect();
         lines.push(format!("    PRIMARY KEY ({})", cols.join(", ")));
     }
+    for fk in &spec.foreign_keys {
+        fk.check()?;
+        lines.push(format!("    {}", fk.clause()));
+    }
     Ok(format!(
         "CREATE TABLE {} (\n{}\n)",
         spec.qualified(),
@@ -230,9 +332,37 @@ pub fn create_all(spec: &TableSpec) -> Result<Vec<String>, String> {
 /// What makes `after` invalid.
 pub fn alter_sql(before: &TableSpec, after: &TableSpec) -> Result<Vec<String>, String> {
     after.validate()?;
+    for fk in &after.foreign_keys {
+        fk.check()?;
+    }
     // Every statement below runs before the rename, so all of them use the old name.
     let table = before.qualified();
     let mut out: Vec<String> = Vec::new();
+
+    // A foreign key that went or changed is dropped first, before a column it covers can go;
+    // new and changed ones are added at the end, once every column exists.
+    let mut add_fks: Vec<&ForeignKeySpec> = Vec::new();
+    for old in &before.foreign_keys {
+        match after
+            .foreign_keys
+            .iter()
+            .find(|f| f.original.as_deref() == Some(old.name.as_str()))
+        {
+            Some(now) if now == old => {},
+            Some(now) => {
+                out.push(format!(
+                    "ALTER TABLE {table} DROP CONSTRAINT {}",
+                    quote_ident(&old.name)
+                ));
+                add_fks.push(now);
+            },
+            None => out.push(format!(
+                "ALTER TABLE {table} DROP CONSTRAINT {}",
+                quote_ident(&old.name)
+            )),
+        }
+    }
+    add_fks.extend(after.foreign_keys.iter().filter(|f| f.original.is_none()));
 
     // NusaDB has no ALTER INDEX: an index whose name or definition changed is dropped and
     // created again. Drops run first, before a column they cover can go; creates run last,
@@ -357,6 +487,11 @@ pub fn alter_sql(before: &TableSpec, after: &TableSpec) -> Result<Vec<String>, S
     }
 
     out.extend(recreate.into_iter().map(|i| create_index(&table, i)));
+    out.extend(
+        add_fks
+            .into_iter()
+            .map(|f| format!("ALTER TABLE {table} ADD {}", f.clause())),
+    );
 
     if after.name.trim() != before.name {
         out.push(format!(
@@ -365,6 +500,80 @@ pub fn alter_sql(before: &TableSpec, after: &TableSpec) -> Result<Vec<String>, S
         ));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod fk_tests {
+    #[test]
+    fn a_rebuilt_constraint_is_not_a_loss() {
+        let all = vec![
+            "ALTER TABLE t DROP CONSTRAINT \"c\"".to_string(),
+            "ALTER TABLE t ADD CONSTRAINT \"c\" FOREIGN KEY (a) REFERENCES p (id)".to_string(),
+        ];
+        assert!(super::readded(&all[0], &all));
+        assert!(!super::readded(&all[0], &all[..1]));
+    }
+
+    use super::*;
+
+    fn table() -> TableSpec {
+        TableSpec {
+            schema: "public".into(),
+            name: "orders".into(),
+            columns: vec![
+                ColumnSpec {
+                    name: "id".into(),
+                    data_type: "int".into(),
+                    primary: true,
+                    original: Some("id".into()),
+                    ..ColumnSpec::default()
+                },
+                ColumnSpec {
+                    name: "customer_id".into(),
+                    data_type: "int".into(),
+                    nullable: true,
+                    original: Some("customer_id".into()),
+                    ..ColumnSpec::default()
+                },
+            ],
+            primary_key_name: Some("orders_pkey".into()),
+            ..TableSpec::default()
+        }
+    }
+
+    #[test]
+    fn foreign_keys_are_added_changed_and_dropped() {
+        let before = table();
+        let mut after = before.clone();
+        after.foreign_keys.push(ForeignKeySpec {
+            name: "orders_customer_fk".into(),
+            columns: "customer_id".into(),
+            ref_table: "customers".into(),
+            ref_columns: "id".into(),
+            on_delete: "CASCADE".into(),
+            on_update: "NO ACTION".into(),
+            original: None,
+        });
+        assert_eq!(
+            alter_sql(&before, &after).unwrap(),
+            [
+                r#"ALTER TABLE "public"."orders" ADD CONSTRAINT "orders_customer_fk" FOREIGN KEY ("customer_id") REFERENCES "customers" ("id") ON DELETE CASCADE"#
+            ]
+        );
+        let mut loaded = after.clone();
+        loaded.foreign_keys[0].original = Some("orders_customer_fk".into());
+        let mut changed = loaded.clone();
+        changed.foreign_keys[0].on_delete = "SET NULL".into();
+        let sql = alter_sql(&loaded, &changed).unwrap();
+        assert!(sql[0].contains("DROP CONSTRAINT \"orders_customer_fk\""));
+        assert!(sql[1].ends_with("ON DELETE SET NULL"));
+        let mut gone = loaded.clone();
+        gone.foreign_keys.clear();
+        assert_eq!(alter_sql(&loaded, &gone).unwrap().len(), 1);
+        let mut bad = after.clone();
+        bad.foreign_keys[0].ref_columns = "id, x".into();
+        assert!(alter_sql(&before, &bad).is_err());
+    }
 }
 
 #[cfg(test)]
@@ -398,6 +607,7 @@ mod tests {
                 predicate: String::new(),
                 original: Some("ix_note".into()),
             }],
+            foreign_keys: Vec::new(),
         }
     }
 

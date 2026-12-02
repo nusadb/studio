@@ -145,6 +145,58 @@ pub fn parse_delimited(
     }
 }
 
+/// Rows already split into cells, as a spreadsheet sheet reads: the first row names the
+/// columns when `header`; an empty cell is NULL, or an empty string unless `empty_is_null`.
+#[must_use]
+pub fn parse_grid(grid: &[Vec<Option<String>>], header: bool, empty_is_null: bool) -> Parsed {
+    let mut records: Vec<Vec<Option<String>>> = grid
+        .iter()
+        .filter(|r| r.iter().any(Option::is_some))
+        .map(|r| {
+            r.iter()
+                .map(|c| match c {
+                    None if !empty_is_null => Some(String::new()),
+                    other => other.clone(),
+                })
+                .collect()
+        })
+        .collect();
+    let width = records.iter().map(Vec::len).max().unwrap_or(0);
+    let names: Vec<String> = if header && !records.is_empty() {
+        records
+            .remove(0)
+            .into_iter()
+            .map(Option::unwrap_or_default)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    for r in &mut records {
+        r.resize(
+            width,
+            if empty_is_null {
+                None
+            } else {
+                Some(String::new())
+            },
+        );
+    }
+    let columns = (0..width)
+        .map(|i| {
+            names
+                .get(i)
+                .map(|c| c.trim().to_owned())
+                .filter(|c| !c.is_empty())
+                .unwrap_or_else(|| format!("column{}", i + 1))
+        })
+        .collect();
+    Parsed {
+        columns,
+        rows: records,
+        named: header,
+    }
+}
+
 /// A JSON array of objects: columns in order of first appearance; `null` and missing keys are
 /// NULL; numbers, booleans, strings as their text; nested arrays and objects as JSON.
 ///
@@ -288,6 +340,21 @@ mod tests {
             map_columns(&p, &["id".into(), "name".into(), "extra".into()]),
             [Some(0), Some(1)]
         );
+    }
+
+    #[test]
+    fn a_sheet_grid_reads_like_a_delimited_file() {
+        let grid = vec![
+            vec![Some("id".to_owned()), Some("name".to_owned())],
+            vec![None, None],
+            vec![Some("1".to_owned()), None],
+        ];
+        let p = parse_grid(&grid, true, true);
+        assert_eq!(p.columns, vec!["id", "name"]);
+        assert_eq!(p.rows, vec![vec![Some("1".to_owned()), None]]);
+        let p = parse_grid(&grid, false, false);
+        assert_eq!(p.columns, vec!["column1", "column2"]);
+        assert_eq!(p.rows[1], vec![Some("1".to_owned()), Some(String::new())]);
     }
 
     #[test]

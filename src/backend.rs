@@ -158,6 +158,30 @@ pub struct ObjectInfo {
     /// Some catalogs are readable only by a superuser; when one could not be read, this says
     /// what is missing so the inspector does not present a partial picture as complete.
     pub notes: Vec<String>,
+    /// Foreign keys of other tables that point at this table.
+    pub referenced_by: Vec<Reference>,
+    /// Views, materialized views and functions whose SQL names this object.
+    pub used_by: Vec<Dependency>,
+    /// Tables a view or materialized view reads.
+    pub uses: Vec<Dependency>,
+    /// How a partitioned table is split (`range (d)`), and its partitions.
+    pub partition_key: Option<String>,
+    pub partitions: Vec<String>,
+}
+
+/// A foreign key elsewhere that points at the described table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reference {
+    pub table: String,
+    pub constraint: String,
+    pub columns: Vec<String>,
+}
+
+/// An object related by its SQL text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Dependency {
+    pub kind: ObjectKind,
+    pub name: String,
 }
 
 /// What a database holds: its schemas, and the tables and views inside them.
@@ -303,6 +327,10 @@ pub trait Backend {
     fn scrape(&self, url: String, reply: Reply<String>);
     /// Every table of `target.database` with its columns and foreign keys, for the diagram.
     fn schema_model(&self, target: Target, reply: Reply<crate::erd::Model>);
+    /// Tables, columns, keys, indexes and views of `target.database`, for schema compare.
+    fn snapshot(&self, target: Target, reply: Reply<crate::compare::Snapshot>);
+    /// Every row `sql` returns, up to `limit` (more is an error), for data compare.
+    fn fetch_rows(&self, target: Target, sql: String, limit: usize, reply: Reply<ResultSet>);
     /// Keep a listener on `target.database` subscribed to exactly `channels`, on a connection of
     /// its own (a listener only hears between its own statements). An empty list stops it.
     fn listen(&self, target: Target, channels: Vec<String>, sink: ListenSink);
@@ -335,6 +363,12 @@ impl<T: Backend + ?Sized> Backend for std::rc::Rc<T> {
     }
     fn schema_model(&self, target: Target, reply: Reply<crate::erd::Model>) {
         (**self).schema_model(target, reply);
+    }
+    fn snapshot(&self, target: Target, reply: Reply<crate::compare::Snapshot>) {
+        (**self).snapshot(target, reply);
+    }
+    fn fetch_rows(&self, target: Target, sql: String, limit: usize, reply: Reply<ResultSet>) {
+        (**self).fetch_rows(target, sql, limit, reply);
     }
     fn listen(&self, target: Target, channels: Vec<String>, sink: ListenSink) {
         (**self).listen(target, channels, sink);
@@ -395,6 +429,12 @@ impl Backend for OfflineBackend {
         reply(Err(self.reason.clone()));
     }
     fn schema_model(&self, _: Target, reply: Reply<crate::erd::Model>) {
+        reply(Err(self.reason.clone()));
+    }
+    fn snapshot(&self, _: Target, reply: Reply<crate::compare::Snapshot>) {
+        reply(Err(self.reason.clone()));
+    }
+    fn fetch_rows(&self, _: Target, _: String, _: usize, reply: Reply<ResultSet>) {
         reply(Err(self.reason.clone()));
     }
     fn listen(&self, _: Target, _: Vec<String>, sink: ListenSink) {

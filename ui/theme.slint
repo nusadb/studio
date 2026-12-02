@@ -4,6 +4,107 @@
 // hard-code a colour or a spacing number: bind to `Theme.*` / `Metrics.*` instead, so a design
 // iteration is a one-file edit.
 
+// Preferences from the Settings screen. Rust saves them and reads the ones its code applies
+// (suggestions, confirmations, scripts, Format SQL and CSV) when they change.
+export global Prefs {
+    // "light", "dark" or "system".
+    in-out property <string> theme: "light";
+    // Row heights: "compact", "normal" or "comfortable".
+    in-out property <string> density: "normal";
+    in-out property <bool> line-numbers: true;
+    // Long lines in the SQL editor wrap at the edge instead of scrolling sideways.
+    in-out property <bool> word-wrap: false;
+    in-out property <bool> suggest: true;
+    in-out property <bool> keyword-upper: true;
+    in-out property <bool> stop-on-error: true;
+    in-out property <bool> confirm-dev: true;
+    // "NULL", "null" or "empty".
+    in-out property <string> null-text: "NULL";
+    in-out property <bool> striped: true;
+    // "comma", "semicolon" or "tab".
+    in-out property <string> csv-separator: "comma";
+    in-out property <bool> csv-header: true;
+    in-out property <bool> show-system: true;
+    in-out property <bool> column-types: true;
+    in-out property <bool> count-rows: false;
+    in-out property <bool> auto-commit: true;
+    // Seconds; 0 for no limit.
+    in-out property <int> statement-timeout: 0;
+    in-out property <int> connect-timeout: 8;
+    in-out property <bool> reopen-last: true;
+    in-out property <bool> restore-tabs: true;
+    in-out property <bool> confirm-exit: true;
+}
+
+// How many characters fit on one line of the SQL editor while wrapping (0: not wrapping), so
+// Rust can number the lines of wrapped text.
+export global EditorWrap {
+    in-out property <int> cols: 0;
+    callback cols-changed();
+}
+
+// Dragging a name from the navigator into the SQL editor; the payload is made and read in Rust.
+export global DragText {
+    // The drag payload for a navigator row: its name as SQL ("" for rows with nothing to give).
+    pure callback make(string) -> data-transfer;
+    pure callback text(data-transfer) -> string;
+    // A name was dropped on the editor at a line and column (counted from 0).
+    callback dropped(string, int, int);
+}
+
+// One column of a row in the record view.
+export struct RecordField {
+    name: string,
+    value: string,
+    null: bool,
+    kind: string,
+}
+
+// One row shown as a form (Open record view), filled by Rust.
+export global RecordStore {
+    in-out property <bool> open;
+    in-out property <string> title;
+    // Column, value, NULL? and type, one entry per column.
+    in-out property <[RecordField]> fields;
+    in-out property <bool> has-prev;
+    in-out property <bool> has-next;
+    callback step(int);
+    callback copy-json();
+}
+
+// Date arithmetic for the grid's date picker, done in Rust.
+export global GridHelp {
+    // Year (0), month (1) or day (2) of a date or timestamp text; today's when it has none.
+    pure callback part(string, int) -> int;
+    // `text` with its date replaced by year, month and day; a timestamp keeps its time.
+    pure callback with-date(string, int, int, int) -> string;
+}
+
+// What the value panel shows for a binary cell, set from Rust when one is opened.
+export global CellPreview {
+    // The value is binary (bytea).
+    in-out property <bool> binary;
+    in-out property <string> hex;
+    in-out property <image> picture;
+    in-out property <bool> has-picture;
+    // "text" | "hex" | "image"
+    in-out property <string> mode: "hex";
+}
+
+// The command palette (Ctrl+K): open from anywhere, filled and run by Rust.
+export global PaletteStore {
+    in-out property <bool> open;
+    in-out property <string> query;
+    callback search(string);
+    callback run(int);
+}
+
+// The Settings search box, matched in Rust (every word, any case).
+export global SettingsFind {
+    in-out property <string> query;
+    pure callback hit(string, string) -> bool;
+}
+
 export global Theme {
     // The app-wide theme switch. Every colour below derives from it, so flipping this one
     // property re-themes the whole window without touching any view.
@@ -78,6 +179,13 @@ export global Theme {
     out property <color> ent-index: dark ? #8D929C : #5D636B;
     out property <color> ent-sequence: dark ? #D9895B : #A8521A;
     out property <color> ent-function: dark ? #B48EDC : #7444B0;
+    // Folders in the navigator, and the type glyphs of columns.
+    out property <color> ent-folder: dark ? #D9A55B : #B7791F;
+    out property <color> ent-key: dark ? #E0C062 : #9A7400;
+    out property <color> col-number: dark ? #6CB4E0 : #1F6FA8;
+    out property <color> col-text: dark ? #7FC79A : #2F7D4A;
+    out property <color> col-time: dark ? #D9895B : #A8521A;
+    out property <color> col-other: dark ? #B48EDC : #7444B0;
     out property <color> ent-policy: dark ? #E5675E : #C2413A;
 
     // ── SQL syntax colours ───────────────────────────────────────────────────
@@ -108,7 +216,7 @@ export global Metrics {
     // ── Chrome geometry, measured from the reference layout ──────────────────
     out property <length> topbar-h: 40px;
     out property <length> rail-w: 40px;
-    out property <length> tree-w: 240px;
+    out property <length> tree-w: 280px;
     out property <length> inspector-w: 260px;
     out property <length> statusbar-h: 24px;
     out property <length> toolbar-h: 32px;
@@ -116,8 +224,8 @@ export global Metrics {
     // Native-dense sizing: compact controls 24–30px, dense rows 19–26px.
     out property <length> control-h: 30px;
     out property <length> control-sm-h: 24px;
-    out property <length> tree-row-h: 22px;
-    out property <length> grid-row-h: 24px;
+    out property <length> tree-row-h: Prefs.density == "compact" ? 20px : Prefs.density == "comfortable" ? 26px : 22px;
+    out property <length> grid-row-h: Prefs.density == "compact" ? 21px : Prefs.density == "comfortable" ? 28px : 24px;
     out property <length> row-h: 26px;
 
     // Type scale anchored on the sheet's 13px base.
@@ -132,7 +240,7 @@ export global Metrics {
     in-out property <length> text-code: 13px;
 
     // Indentation added per level of the object tree.
-    out property <length> tree-indent: 13px;
+    out property <length> tree-indent: 12px;
 
     // A missing family falls back to the platform default, so an unbundled font degrades
     // gracefully rather than failing to render.

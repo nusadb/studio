@@ -396,7 +396,7 @@ impl Controller {
         let (policy_allowed, blocked, table_label) = match &state.table {
             Some((schema, name)) if !edit.rls_readable => (
                 false,
-                "Policies are kept in superuser-only catalogs: connect as a superuser to change them."
+                "Policies are kept in catalogs only a superuser can read: connect as a superuser to change them."
                     .to_owned(),
                 label(schema, name),
             ),
@@ -758,7 +758,10 @@ impl Controller {
         if statements.is_empty() {
             return;
         }
-        if let Some(found) = risk::assess(&statements, production) {
+        if let Some(found) = (production || crate::prefs::confirm_dev())
+            .then(|| risk::assess(&statements, production))
+            .flatten()
+        {
             self.ask(
                 window,
                 Pending::ApplySecurity,

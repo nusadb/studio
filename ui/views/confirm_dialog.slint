@@ -103,12 +103,25 @@ export component ConfirmDialog inherits Rectangle {
                     padding: Metrics.s3;
                     spacing: 6px;
 
-                    for reason[i] in root.reasons: Text {
-                        text: root.codes[i] || !root.bullets ? reason : "•  " + reason;
-                        color: Theme.foreground;
-                        font-size: root.codes[i] ? Metrics.text-code - 1px : Metrics.text-sm;
-                        font-family: root.codes[i] ? Metrics.font-mono : Metrics.font-ui;
-                        wrap: word-wrap;
+                    // A bullet hangs in its own column, so wrapped lines stay aligned.
+                    for reason[i] in root.reasons: HorizontalLayout {
+                        spacing: 8px;
+
+                        if root.bullets && !root.codes[i]: Text {
+                            text: "•";
+                            color: Theme.foreground;
+                            font-size: Metrics.text-sm;
+                            vertical-alignment: top;
+                        }
+
+                        Text {
+                            text: reason;
+                            color: Theme.foreground;
+                            font-size: root.codes[i] ? Metrics.text-code - 1px : Metrics.text-sm;
+                            font-family: root.codes[i] ? Metrics.font-mono : Metrics.font-ui;
+                            wrap: word-wrap;
+                            horizontal-stretch: 1;
+                        }
                     }
                 }
             }

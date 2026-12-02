@@ -1,0 +1,548 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme, Metrics } from "../theme.slint";
+import { CompareRow } from "../models.slint";
+import { Icon } from "../components/icon.slint";
+import { AppButton } from "../components/app_button.slint";
+import { Checkbox } from "../components/checkbox.slint";
+import { Select } from "../components/select.slint";
+import { TextField } from "../components/text_field.slint";
+
+component Segment inherits Rectangle {
+    in property <string> label;
+    in property <bool> on;
+    callback picked();
+
+    height: 26px;
+    width: seg-text.preferred-width + 24px;
+    border-radius: Metrics.radius;
+    background: root.on ? Theme.card : touch.has-hover ? Theme.muted : Colors.transparent;
+    border-width: root.on ? 1px : 0px;
+    border-color: Theme.border;
+
+    seg-text := Text {
+        text: root.label;
+        color: root.on ? Theme.foreground : Theme.muted-fg;
+        font-size: Metrics.text-sm;
+        font-weight: root.on ? 600 : 400;
+    }
+
+    touch := TouchArea {
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { root.picked(); }
+    }
+}
+
+component Caption inherits Text {
+    color: Theme.muted-fg;
+    font-size: Metrics.text-xs;
+    font-weight: 600;
+    vertical-alignment: center;
+}
+
+// One side of the comparison: the database and, below it, its schema or table.
+component Side inherits VerticalLayout {
+    in property <string> caption;
+    in property <[string]> databases;
+    in property <int> database;
+    in property <string> part-caption;
+    in property <[string]> parts;
+    in property <int> part;
+    in property <bool> loading;
+    callback pick-database(int);
+    callback pick-part(int);
+
+    spacing: Metrics.s2;
+    horizontal-stretch: 1;
+    // Both sides share the width evenly, whatever their captions say.
+    preferred-width: 100px;
+    min-width: 200px;
+
+    Caption {
+        text: root.caption;
+        overflow: elide;
+    }
+
+    Select {
+        options: root.databases;
+        selected: root.database;
+        placeholder: "Choose a database…";
+        picked(i) => { root.pick-database(i); }
+    }
+
+    HorizontalLayout {
+        spacing: Metrics.s2;
+
+        Caption {
+            text: root.part-caption;
+            width: 52px;
+        }
+
+        Select {
+            options: root.parts;
+            selected: root.part;
+            mono: true;
+            placeholder: root.loading ? "Reading…" : root.database < 0 ? "Choose the database first" : "Choose…";
+            picked(i) => { root.pick-part(i); }
+        }
+    }
+}
+
+// Schema compare and data compare: two databases (or schemas, or tables) side by side, every
+// difference listed, and the script that makes the target match the source.
+export component CompareView inherits Rectangle {
+    // "schema" | "data"
+    in property <string> mode: "schema";
+    in property <[string]> databases;
+    in property <int> source: -1;
+    in property <int> target: -1;
+    in property <[string]> source-parts;
+    in property <[string]> target-parts;
+    in property <int> source-part: -1;
+    in property <int> target-part: -1;
+    in property <bool> source-loading;
+    in property <bool> target-loading;
+    in-out property <string> key;
+    // "" | "running" | "ready" | "error"
+    in property <string> state;
+    in property <string> error;
+    in property <string> summary;
+    in property <[CompareRow]> rows;
+    in property <string> script;
+    in property <int> chosen;
+    callback pick-mode(string);
+    callback pick-side(bool, int);
+    callback pick-part(bool, int);
+    callback key-edited(string);
+    callback compare();
+    callback swap();
+    callback toggle(int, bool);
+    callback toggle-all(bool);
+    callback open-script();
+    callback copy-script();
+
+    background: Theme.background;
+    min-width: 0px;
+    min-height: 0px;
+
+    VerticalLayout {
+        // ── Header ───────────────────────────────────────────────────────────
+        Rectangle {
+            min-height: 44px;
+            max-height: 44px;
+
+            Rectangle {
+                y: parent.height - 1px;
+                height: 1px;
+                background: Theme.border;
+            }
+
+            HorizontalLayout {
+                padding-left: Metrics.s3;
+                padding-right: Metrics.s3;
+                spacing: Metrics.s3;
+
+                VerticalLayout {
+                    alignment: center;
+
+                    Icon {
+                        name: "branch";
+                        tint: Theme.muted-fg;
+                        size: 14px;
+                    }
+                }
+
+                Text {
+                    text: "Compare";
+                    color: Theme.foreground;
+                    font-size: Metrics.text-md;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+
+                VerticalLayout {
+                    alignment: center;
+
+                    Rectangle {
+                        height: 32px;
+                        border-radius: Metrics.radius;
+                        background: Theme.muted;
+
+                        HorizontalLayout {
+                            padding: 3px;
+                            spacing: 2px;
+
+                            Segment {
+                                label: "Schema";
+                                on: root.mode == "schema";
+                                picked => { root.pick-mode("schema"); }
+                            }
+
+                            Segment {
+                                label: "Data";
+                                on: root.mode == "data";
+                                picked => { root.pick-mode("data"); }
+                            }
+                        }
+                    }
+                }
+
+                Rectangle { horizontal-stretch: 1; }
+            }
+        }
+
+        // ── What to compare ──────────────────────────────────────────────────
+        Rectangle {
+            background: Theme.card;
+
+            Rectangle {
+                y: parent.height - 1px;
+                height: 1px;
+                background: Theme.border;
+            }
+
+            VerticalLayout {
+                padding: Metrics.s3;
+                spacing: Metrics.s3;
+
+                HorizontalLayout {
+                    spacing: Metrics.s3;
+
+                    Side {
+                        caption: "SOURCE";
+                        databases: root.databases;
+                        database: root.source;
+                        part-caption: root.mode == "schema" ? "Schema" : "Table";
+                        parts: root.source-parts;
+                        part: root.source-part;
+                        loading: root.source-loading;
+                        pick-database(i) => { root.pick-side(true, i); }
+                        pick-part(i) => { root.pick-part(true, i); }
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        padding-top: 16px;
+
+                        AppButton {
+                            icon: "next";
+                            variant: "ghost";
+                            size: "sm";
+                            tooltip: "Swap source and target";
+                            clicked => { root.swap(); }
+                        }
+                    }
+
+                    Side {
+                        caption: "TARGET (the script changes this one)";
+                        databases: root.databases;
+                        database: root.target;
+                        part-caption: root.mode == "schema" ? "Schema" : "Table";
+                        parts: root.target-parts;
+                        part: root.target-part;
+                        loading: root.target-loading;
+                        pick-database(i) => { root.pick-side(false, i); }
+                        pick-part(i) => { root.pick-part(false, i); }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: Metrics.s2;
+
+                    if root.mode == "data": Caption {
+                        text: "KEY COLUMNS";
+                    }
+
+                    if root.mode == "data": TextField {
+                        width: 260px;
+                        mono: true;
+                        text: root.key;
+                        placeholder: "id";
+                        edited => { root.key-edited(self.text); }
+                        accepted => { root.compare(); }
+                    }
+
+                    if root.mode == "data": Text {
+                        text: "Rows are matched on these; the source table's primary key by default.";
+                        color: Theme.muted-fg;
+                        font-size: Metrics.text-xs;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        horizontal-stretch: 1;
+                    }
+
+                    if root.mode == "schema": Text {
+                        text: "Tables, columns, keys, checks, foreign keys, indexes, sequences and views.";
+                        color: Theme.muted-fg;
+                        font-size: Metrics.text-xs;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+
+                    AppButton {
+                        label: root.state == "running" ? "Comparing…" : "Compare";
+                        icon: "play";
+                        enabled: root.state != "running" && root.source >= 0 && root.target >= 0
+                            && root.source-part >= 0 && root.target-part >= 0;
+                        clicked => { root.compare(); }
+                    }
+                }
+            }
+        }
+
+        // ── Differences ──────────────────────────────────────────────────────
+        if root.state != "ready": Rectangle {
+            vertical-stretch: 1;
+
+            VerticalLayout {
+                alignment: center;
+                spacing: Metrics.s2;
+                padding: Metrics.s5;
+
+                HorizontalLayout {
+                    alignment: center;
+
+                    Icon {
+                        name: root.state == "error" ? "error" : "branch";
+                        tint: root.state == "error" ? Theme.destructive : Theme.muted-fg;
+                        size: 22px;
+                    }
+                }
+
+                Text {
+                    text: root.state == "running" ? "Comparing…"
+                        : root.state == "error" ? "The comparison could not finish"
+                        : root.mode == "schema" ? "Compare two schemas" : "Compare the rows of two tables";
+                    color: Theme.foreground;
+                    font-size: Metrics.text-md;
+                    font-weight: 500;
+                    horizontal-alignment: center;
+                }
+
+                Text {
+                    text: root.state == "error" ? root.error
+                        : root.mode == "schema"
+                        ? "Pick a source and a target. Each difference is listed with the statements that make the target match the source; untick any you want to leave alone."
+                        : "Pick two tables and the columns that identify a row. Rows only in the source are inserted, rows only in the target deleted, and changed rows updated.";
+                    color: Theme.muted-fg;
+                    font-size: Metrics.text-sm;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                }
+            }
+        }
+
+        if root.state == "ready": VerticalLayout {
+            vertical-stretch: 1;
+
+            Rectangle {
+                min-height: 34px;
+                max-height: 34px;
+
+                Rectangle {
+                    y: parent.height - 1px;
+                    height: 1px;
+                    background: Theme.border;
+                }
+
+                HorizontalLayout {
+                    padding-left: Metrics.s3;
+                    padding-right: Metrics.s3;
+                    spacing: Metrics.s2;
+
+                    VerticalLayout {
+                        alignment: center;
+
+                        Checkbox {
+                            checked: root.rows.length > 0 && root.chosen == root.rows.length;
+                            enabled: root.rows.length > 0;
+                            toggled(on) => { root.toggle-all(on); }
+                        }
+                    }
+
+                    Text {
+                        text: root.summary;
+                        color: Theme.foreground;
+                        font-size: Metrics.text-sm;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        horizontal-stretch: 1;
+                    }
+                }
+            }
+
+            if root.rows.length == 0: Rectangle {
+                vertical-stretch: 1;
+
+                VerticalLayout {
+                    alignment: center;
+                    spacing: Metrics.s2;
+
+                    HorizontalLayout {
+                        alignment: center;
+
+                        Icon {
+                            name: "check";
+                            tint: Theme.success;
+                            size: 22px;
+                        }
+                    }
+
+                    Text {
+                        text: root.mode == "schema" ? "The two schemas are the same." : "The two tables hold the same rows.";
+                        color: Theme.foreground;
+                        font-size: Metrics.text-md;
+                        horizontal-alignment: center;
+                    }
+                }
+            }
+
+            if root.rows.length > 0: list := ScrollView {
+                vertical-stretch: 1;
+                viewport-height: root.rows.length * 30px;
+
+                for row[i] in root.rows: Rectangle {
+                    x: 0;
+                    y: i * 30px;
+                    width: list.visible-width;
+                    height: 30px;
+                    background: hover.has-hover ? Theme.muted.with-alpha(0.6) : Colors.transparent;
+
+                    Rectangle {
+                        y: parent.height - 1px;
+                        height: 1px;
+                        background: Theme.border.with-alpha(0.5);
+                    }
+
+                    hover := TouchArea {
+                        clicked => { root.toggle(i, !row.on); }
+                    }
+
+                    HorizontalLayout {
+                        padding-left: Metrics.s3;
+                        padding-right: Metrics.s3;
+                        spacing: Metrics.s3;
+
+                        VerticalLayout {
+                            alignment: center;
+
+                            Checkbox {
+                                checked: row.on;
+                                toggled(on) => { root.toggle(i, on); }
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            width: 112px;
+
+                            Rectangle {
+                                height: 20px;
+                                width: badge-text.preferred-width + 14px;
+                                x: 0;
+                                border-radius: 10px;
+                                property <color> tone: row.change == "missing" ? Theme.success
+                                    : row.change == "extra" ? Theme.destructive : Theme.warning;
+                                background: self.tone.with-alpha(0.14);
+
+                                badge-text := Text {
+                                    text: row.change == "missing" ? "Only in source"
+                                        : row.change == "extra" ? "Only in target" : "Different";
+                                    color: parent.tone;
+                                    font-size: Metrics.text-xs;
+                                    font-weight: 600;
+                                }
+                            }
+                        }
+
+                        Text {
+                            text: row.kind;
+                            width: 84px;
+                            color: Theme.muted-fg;
+                            font-size: Metrics.text-xs;
+                            vertical-alignment: center;
+                        }
+
+                        Text {
+                            text: row.object;
+                            width: 240px;
+                            color: Theme.foreground;
+                            font-size: Metrics.text-sm;
+                            font-family: Metrics.font-mono;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+
+                        Text {
+                            text: row.detail;
+                            color: Theme.muted-fg;
+                            font-size: Metrics.text-xs;
+                            font-family: Metrics.font-mono;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            horizontal-stretch: 1;
+                        }
+                    }
+                }
+            }
+
+            // ── Script ───────────────────────────────────────────────────────
+            if root.rows.length > 0: Rectangle {
+                min-height: 200px;
+                max-height: 200px;
+                background: Theme.card;
+
+                Rectangle {
+                    y: 0;
+                    height: 1px;
+                    background: Theme.border;
+                }
+
+                VerticalLayout {
+                    padding: Metrics.s3;
+                    spacing: Metrics.s2;
+
+                    HorizontalLayout {
+                        spacing: Metrics.s2;
+
+                        Caption {
+                            text: "SCRIPT FOR THE TARGET · " + root.chosen + " of " + root.rows.length + " chosen";
+                            horizontal-stretch: 1;
+                        }
+
+                        AppButton {
+                            label: "Copy";
+                            icon: "copy";
+                            variant: "outline";
+                            size: "sm";
+                            enabled: root.script != "";
+                            clicked => { root.copy-script(); }
+                        }
+
+                        AppButton {
+                            label: "Open in SQL editor";
+                            icon: "code";
+                            size: "sm";
+                            enabled: root.script != "";
+                            clicked => { root.open-script(); }
+                        }
+                    }
+
+                    ScrollView {
+                        vertical-stretch: 1;
+                        viewport-height: script-text.preferred-height + 8px;
+                        viewport-width: max(self.visible-width, script-text.preferred-width + 8px);
+
+                        script-text := Text {
+                            x: 0;
+                            y: 0;
+                            text: root.script == "" ? "-- Nothing chosen." : root.script;
+                            color: root.script == "" ? Theme.muted-fg : Theme.foreground;
+                            font-size: Metrics.text-xs;
+                            font-family: Metrics.font-mono;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

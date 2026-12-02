@@ -1,0 +1,328 @@
+// The controls of the Chart tab: the kind picker, column pickers, on / off options and the
+// export menu, plus the colours every chart shape uses.
+import { Theme, Metrics } from "../theme.slint";
+import { ChartStore } from "../stores.slint";
+import { Select, Pill } from "select.slint";
+import { AppButton } from "app_button.slint";
+import { Icon } from "icon.slint";
+
+// Colours of chart shapes: 0..7 the series palette, -1 neutral, -2 sequential (by shade),
+// -3 the page background.
+export global ChartInk {
+    public pure function ink(s: int, shade: float) -> color {
+        if (s == -1) {
+            return Theme.muted-fg;
+        }
+        if (s == -2) {
+            return Theme.primary.with-alpha(0.1 + 0.9 * max(0, min(1, shade)));
+        }
+        if (s == -3) {
+            return Theme.background;
+        }
+        return Theme.series[Math.mod(s, 8)];
+    }
+}
+
+export component FieldLabel inherits Text {
+    color: Theme.muted-fg;
+    font-size: Metrics.text-sm;
+    vertical-alignment: center;
+}
+
+// A column picker with an optional × that clears it.
+export component ColumnPick inherits HorizontalLayout {
+    in property <string> label;
+    in property <int> selected;
+    in property <string> placeholder: "Choose…";
+    // An optional pick offers its "no column" choice first in the list: "None", "Count rows"
+    // or "From Open" (`none` says which list).
+    in property <bool> clearable: true;
+    in property <string> none: "none";
+    in property <length> box-width: 112px;
+    callback picked(int);
+
+    spacing: 6px;
+    horizontal-stretch: 0;
+
+    FieldLabel {
+        text: root.label;
+        horizontal-stretch: 0;
+    }
+
+    VerticalLayout {
+        alignment: center;
+
+        // Narrow windows shrink the picker down to its minimum instead of pushing controls off
+        // the edge.
+        Select {
+            min-width: 76px;
+            preferred-width: root.box-width;
+            max-width: root.box-width;
+            horizontal-stretch: 1;
+            options: !root.clearable ? ChartStore.columns
+                : root.none == "count" ? ChartStore.columns-count
+                : root.none == "open" ? ChartStore.columns-open
+                : ChartStore.columns-none;
+            selected: root.clearable ? root.selected + 1 : root.selected;
+            placeholder: root.placeholder;
+            mono: true;
+            picked(i) => {
+                root.picked(root.clearable ? i - 1 : i);
+            }
+        }
+    }
+}
+
+// An on / off option in the second row.
+export component Toggle inherits VerticalLayout {
+    in property <string> label;
+    in property <string> tooltip;
+    in property <bool> on;
+    callback picked();
+
+    alignment: center;
+
+    Pill {
+        label: root.label;
+        tooltip: root.tooltip;
+        on: root.on;
+        picked => {
+            root.picked();
+        }
+    }
+}
+
+
+// The chart kind: a button showing the current kind; a click opens every kind, grouped.
+export component KindPicker inherits Rectangle {
+    in property <string> kind;
+    in property <string> label;
+    callback picked(string);
+    // The description of the hovered kind, shown under the lists.
+    property <string> hint;
+
+    min-width: 104px;
+    preferred-width: 128px;
+    max-width: 128px;
+    height: Metrics.control-h;
+    border-radius: Metrics.radius;
+    border-width: 1px;
+    border-color: touch.has-hover ? Theme.muted-fg : Theme.border;
+    background: Theme.input-bg;
+
+    HorizontalLayout {
+        padding-left: Metrics.s2;
+        padding-right: 6px;
+        spacing: 4px;
+
+        Text {
+            text: root.label;
+            color: Theme.foreground;
+            font-size: Metrics.text-sm;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+        }
+
+        VerticalLayout {
+            alignment: center;
+
+            Icon {
+                name: "chevron-down";
+                size: 12px;
+                tint: Theme.muted-fg;
+            }
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: MouseCursor.pointer;
+        clicked => {
+            menu.show();
+        }
+    }
+
+    menu := PopupWindow {
+        x: 0;
+        y: root.height + 2px;
+        width: 486px;
+        height: 220px;
+
+        Rectangle {
+            border-radius: Metrics.radius;
+            border-width: 1px;
+            border-color: Theme.border;
+            background: Theme.popover;
+            drop-shadow-blur: 12px;
+            drop-shadow-color: #00000033;
+
+            VerticalLayout {
+            HorizontalLayout {
+                padding: 8px;
+                padding-bottom: 4px;
+                spacing: 8px;
+
+                for group in [
+                    { title: "Compare and trend", items: [
+                        { id: "bar", label: "Bar", tip: "Totals per group; stacked, 100 % or horizontal" },
+                        { id: "line", label: "Line", tip: "A trend along X, one line per series" },
+                        { id: "area", label: "Area", tip: "A trend with its parts, overlapping or stacked" },
+                        { id: "pareto", label: "Pareto", tip: "Largest first with the cumulative share (80/20)" },
+                        { id: "candle", label: "Candlestick", tip: "Open, high, low and close per period" },
+                    ] },
+                    { title: "Distribution", items: [
+                        { id: "histogram", label: "Histogram", tip: "How one number is spread" },
+                        { id: "box", label: "Box plot", tip: "Median, quartiles and outliers per group" },
+                        { id: "violin", label: "Violin", tip: "The shape of each group's spread" },
+                        { id: "density", label: "Density", tip: "Smoothed distributions, overlaid" },
+                        { id: "scatter", label: "Scatter", tip: "Two numbers per row; bubbles and trend lines" },
+                    ] },
+                    { title: "Parts and places", items: [
+                        { id: "pie", label: "Pie", tip: "Shares of a whole" },
+                        { id: "treemap", label: "Treemap", tip: "Shares as tiles, nested one level" },
+                        { id: "heatmap", label: "Heatmap", tip: "A value for each pair of two groupings" },
+                        { id: "funnel", label: "Funnel", tip: "Stages and the share kept at each" },
+                        { id: "map", label: "Map", tip: "Provinces or countries by value, or points" },
+                    ] },
+                ]: VerticalLayout {
+                    width: 150px;
+                    spacing: 0px;
+                    alignment: start;
+
+                    Text {
+                        height: 22px;
+                        text: group.title;
+                        color: Theme.muted-fg;
+                        font-size: Metrics.text-xs;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        x: 8px;
+                    }
+
+                    for item in group.items: Rectangle {
+                        height: 30px;
+                        border-radius: Metrics.radius;
+                        background: item-touch.has-hover ? Theme.muted : item.id == root.kind ? Theme.primary.with-alpha(0.10) : Colors.transparent;
+
+                        Text {
+                            x: 8px;
+                            width: parent.width - 16px;
+                            height: parent.height;
+                            text: item.label;
+                            color: item.id == root.kind ? Theme.accent-fg : Theme.foreground;
+                            font-size: Metrics.text-sm;
+                            font-weight: item.id == root.kind ? 600 : 400;
+                            vertical-alignment: center;
+                        }
+
+                        item-touch := TouchArea {
+                            mouse-cursor: MouseCursor.pointer;
+                            clicked => {
+                                root.picked(item.id);
+                                menu.close();
+                            }
+                            changed has-hover => {
+                                if (self.has-hover) {
+                                    root.hint = item.tip;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
+                height: 1px;
+                background: Theme.border;
+            }
+
+            Text {
+                height: 30px;
+                x: 16px;
+                width: parent.width - 32px;
+                text: root.hint != "" ? root.hint : "Pick a chart; the columns adjust to it.";
+                color: Theme.muted-fg;
+                font-size: Metrics.text-xs;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            }
+        }
+    }
+}
+
+// Copy or save the chart: one button with a short menu.
+export component ExportMenu inherits Rectangle {
+    in property <bool> enabled;
+    width: button.preferred-width;
+    height: button.preferred-height;
+
+    button := AppButton {
+        icon: "download";
+        tooltip: "Copy or save the chart";
+        variant: "ghost";
+        size: "sm";
+        enabled: root.enabled;
+        clicked => {
+            menu.show();
+        }
+    }
+
+    menu := PopupWindow {
+        x: root.width - 236px;
+        y: root.height + 4px;
+        width: 236px;
+        height: 3 * 30px + 10px;
+
+        Rectangle {
+            border-radius: Metrics.radius;
+            border-width: 1px;
+            border-color: Theme.border;
+            background: Theme.popover;
+            drop-shadow-blur: 12px;
+            drop-shadow-color: #00000033;
+
+            VerticalLayout {
+                padding: 5px;
+
+                for item[i] in [
+                    { label: "Copy data for a spreadsheet" },
+                    { label: "Copy as SVG" },
+                    { label: "Save as SVG…" },
+                ]: Rectangle {
+                    height: 30px;
+                    border-radius: Metrics.radius;
+                    background: item-touch.has-hover ? Theme.muted : Colors.transparent;
+
+                    Text {
+                        x: 10px;
+                        height: parent.height;
+                        text: item.label;
+                        color: Theme.foreground;
+                        font-size: Metrics.text-sm;
+                        vertical-alignment: center;
+                    }
+
+                    item-touch := TouchArea {
+                        mouse-cursor: MouseCursor.pointer;
+                        clicked => {
+                            menu.close();
+                            if (i == 0) {
+                                ChartStore.copy-data();
+                            } else if (i == 1) {
+                                ChartStore.copy-svg();
+                            } else {
+                                ChartStore.export-svg();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component Divider inherits Rectangle {
+    width: 1px;
+    height: 18px;
+    background: Theme.border;
+}

@@ -1,6 +1,7 @@
 import { ScrollView } from "std-widgets.slint";
 import { Theme, Metrics } from "../theme.slint";
-import { DesignColumn, DesignIndex } from "../models.slint";
+import { DesignColumn, DesignIndex, DesignFk } from "../models.slint";
+import { Select } from "../components/select.slint";
 import { Icon } from "../components/icon.slint";
 import { AppButton } from "../components/app_button.slint";
 import { Checkbox } from "../components/checkbox.slint";
@@ -105,6 +106,14 @@ export component Designer inherits Rectangle {
     in property <bool> applying;
     in property <bool> has-target;
     in property <[DesignIndex]> indexes;
+    in property <[DesignFk]> fks;
+    callback fk-edited(int, string, string);
+    property <[string]> fk-rules: ["NO ACTION", "CASCADE", "SET NULL", "SET DEFAULT", "RESTRICT"];
+    pure function rule-index(rule: string) -> int {
+        return rule == "CASCADE" ? 1 : rule == "SET NULL" ? 2 : rule == "SET DEFAULT" ? 3 : rule == "RESTRICT" ? 4 : 0;
+    }
+    callback add-fk();
+    callback remove-fk(int);
     // "columns" | "indexes"
     in-out property <string> tab: "columns";
     callback index-edited(int, string, string);
@@ -342,7 +351,7 @@ export component Designer inherits Rectangle {
             padding-left: Metrics.s2;
             alignment: start;
 
-            for t[i] in [{ id: "columns", label: "Columns", n: root.columns.length }, { id: "indexes", label: "Indexes", n: root.indexes.length }]: Rectangle {
+            for t[i] in [{ id: "columns", label: "Columns", n: root.columns.length }, { id: "indexes", label: "Indexes", n: root.indexes.length }, { id: "fks", label: "Foreign keys", n: root.fks.length }]: Rectangle {
                 width: tab-text.preferred-width + 24px;
 
                 tab-text := Text {
@@ -701,6 +710,167 @@ export component Designer inherits Rectangle {
 
                 Text {
                     text: "Indexes created by PRIMARY KEY, UNIQUE and foreign keys belong to their constraint and are not listed.";
+                    color: Theme.muted-fg;
+                    font-size: Metrics.text-xs;
+                    wrap: word-wrap;
+                }
+            }
+        }
+
+        // ── Foreign keys ─────────────────────────────────────────────────────
+        if root.tab == "fks": Rectangle {
+            min-height: 26px;
+            max-height: 26px;
+            background: Theme.card;
+
+            Rectangle {
+                y: 0;
+                width: parent.width;
+                height: 1px;
+                background: Theme.border;
+            }
+
+            Rectangle {
+                y: parent.height - 1px;
+                width: parent.width;
+                height: 1px;
+                background: Theme.border;
+            }
+
+            HorizontalLayout {
+                padding-left: Metrics.s1;
+
+                Rectangle { width: Cols.grip; }
+                Heading { text: "NAME"; width: Cols.name; }
+                Heading { text: "COLUMNS"; width: 150px; }
+                Heading { text: "POINTS AT TABLE"; width: 160px; }
+                Heading { text: "ITS COLUMNS"; width: 130px; }
+                Heading { text: "ON DELETE"; width: 120px; }
+                Heading { text: "ON UPDATE"; width: 120px; }
+                Rectangle { width: Cols.remove; }
+            }
+        }
+
+        if root.tab == "fks": fkgrid := ScrollView {
+            vertical-stretch: 1;
+            min-height: 80px;
+            viewport-height: root.fks.length * 32px + 72px;
+            viewport-width: max(self.visible-width, Cols.grip + Cols.name + 680px + Cols.remove + 40px);
+
+            for fk[i] in root.fks: Rectangle {
+                x: 0;
+                y: i * 32px;
+                width: fkgrid.viewport-width;
+                height: 32px;
+                background: fk.state == "new" ? Theme.success.with-alpha(0.08)
+                    : fk.state == "changed" ? Theme.warning.with-alpha(0.10)
+                    : Colors.transparent;
+
+                Rectangle {
+                    y: parent.height - 1px;
+                    width: parent.width;
+                    height: 1px;
+                    background: Theme.border.with-alpha(0.5);
+                }
+
+                HorizontalLayout {
+                    padding-left: Metrics.s1;
+                    padding-top: 3px;
+                    padding-bottom: 3px;
+                    alignment: start;
+
+                    Rectangle { width: Cols.grip; }
+
+                    CellInput {
+                        width: Cols.name - 6px;
+                        text: fk.name;
+                        placeholder: "name";
+                        edited(text) => { root.fk-edited(i, "name", text); }
+                    }
+
+                    Rectangle { width: 6px; }
+
+                    CellInput {
+                        width: 144px;
+                        text: fk.columns;
+                        placeholder: "customer_id";
+                        edited(text) => { root.fk-edited(i, "columns", text); }
+                    }
+
+                    Rectangle { width: 6px; }
+
+                    CellInput {
+                        width: 154px;
+                        text: fk.ref-table;
+                        placeholder: "customers";
+                        edited(text) => { root.fk-edited(i, "ref_table", text); }
+                    }
+
+                    Rectangle { width: 6px; }
+
+                    CellInput {
+                        width: 124px;
+                        text: fk.ref-columns;
+                        placeholder: "id";
+                        edited(text) => { root.fk-edited(i, "ref_columns", text); }
+                    }
+
+                    Rectangle { width: 6px; }
+
+                    Select {
+                        width: 114px;
+                        height: 26px;
+                        options: root.fk-rules;
+                        selected: root.rule-index(fk.on-delete);
+                        picked(v) => { root.fk-edited(i, "on_delete", root.fk-rules[v]); }
+                    }
+
+                    Rectangle { width: 6px; }
+
+                    Select {
+                        width: 114px;
+                        height: 26px;
+                        options: root.fk-rules;
+                        selected: root.rule-index(fk.on-update);
+                        picked(v) => { root.fk-edited(i, "on_update", root.fk-rules[v]); }
+                    }
+
+                    Rectangle {
+                        width: Cols.remove;
+
+                        AppButton {
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            icon: "close";
+                            tooltip: "Drop this foreign key";
+                            variant: "ghost";
+                            size: "sm";
+                            clicked => { root.remove-fk(i); }
+                        }
+                    }
+                }
+            }
+
+            VerticalLayout {
+                x: Metrics.s1 + Cols.grip;
+                y: root.fks.length * 32px + 8px;
+                width: fkgrid.visible-width - 2 * Metrics.s3;
+                spacing: Metrics.s2;
+
+                HorizontalLayout {
+                    alignment: start;
+
+                    AppButton {
+                        label: "Add foreign key";
+                        icon: "plus";
+                        variant: "outline";
+                        size: "sm";
+                        clicked => { root.add-fk(); }
+                    }
+                }
+
+                Text {
+                    text: "Columns and the columns they point at are matched in order; several are separated by commas.";
                     color: Theme.muted-fg;
                     font-size: Metrics.text-xs;
                     wrap: word-wrap;

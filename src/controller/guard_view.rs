@@ -68,7 +68,9 @@ impl Controller {
             return CloseRequestResponse::HideWindow;
         }
         let lost = self.unsaved_work();
-        if lost.is_empty() {
+        if lost.is_empty() || !window.global::<crate::ui::Prefs>().get_confirm_exit() {
+            // Stop the event loop outright: a popup or tooltip window must not keep it going.
+            let _ = slint::quit_event_loop();
             return CloseRequestResponse::HideWindow;
         }
         self.ask(window, Pending::Quit, "Quit NusaDB Studio?", &lost, "Quit");

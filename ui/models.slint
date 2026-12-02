@@ -20,6 +20,32 @@ export struct ServerRow {
     tls: bool,
     // "Last connected 5 min ago" / "Never connected".
     last-used: string,
+    // "5 min ago" / "never", and the date and time it happened.
+    last-ago: string,
+    last-at: string,
+    folder: string,
+    // Starts a new folder group in the list (only when servers have folders).
+    group-start: bool,
+    // The group's heading, shown above the first row of a group.
+    group-label: string,
+    user: string,
+    database: string,
+    host: string,
+    port: string,
+    // "user@host:port" of the SSH bastion, or empty.
+    ssh: string,
+    ssh-auth: string,
+    ca-path: string,
+    // "keychain" | "session" | "none"
+    password: string,
+    // "NusaDB 0.1.0" once connected, else empty.
+    version: string,
+    // Databases on the server once connected; -1 while unknown.
+    databases: int,
+    database-list: string,
+    // Why the last connection failed.
+    error: string,
+    metrics: string,
 }
 
 // One visible line of the object tree.
@@ -27,6 +53,13 @@ export struct ServerRow {
 // The tree is flattened in Rust rather than modelled as nested Slint components: a flat list
 // keeps rendering a single `for` loop and makes scrolling, selection, and keyboard traversal
 // ordinary list operations instead of recursive ones.
+// One entry of the command palette (Ctrl+K).
+export struct PaletteItem {
+    label: string,
+    hint: string,
+    icon: string,
+}
+
 export struct TreeRow {
     // Unique across the whole tree.
     id: string,
@@ -196,6 +229,28 @@ export struct DesignIndex {
     state: string,
 }
 
+// One difference found by schema or data compare.
+export struct CompareRow {
+    // "missing" (only in source) | "extra" (only in target) | "different"
+    change: string,
+    kind: string,
+    object: string,
+    detail: string,
+    on: bool,
+}
+
+// One foreign key in the table designer.
+export struct DesignFk {
+    name: string,
+    columns: string,
+    ref-table: string,
+    ref-columns: string,
+    on-delete: string,
+    on-update: string,
+    // "" | "new" | "changed"
+    state: string,
+}
+
 // ── Security ──────────────────────────────────────────────────────────────────
 
 // A role in the Security list. `state`: "" | "new" | "changed" | "dropped".
@@ -344,9 +399,15 @@ export struct ChartBar {
     x1: float,
     y0: float,
     h: float,
+    // 0..7 the palette, -1 neutral, -2 sequential (by shade), -3 the page background.
     series: int,
     label: string,
     value: string,
+    shade: float,
+    // Text inside the rectangle, shown when it fits.
+    caption: string,
+    opacity: float,
+    outline: bool,
 }
 
 export struct ChartPoint {
@@ -354,6 +415,37 @@ export struct ChartPoint {
     y: float,
     label: string,
     series: int,
+    // Radius in pixels; 0 for the default dot.
+    r: float,
+}
+
+// Polylines as path commands in plot pixels.
+export struct ChartLine {
+    commands: string,
+    series: int,
+    fill: bool,
+    stroke: bool,
+    width: float,
+    opacity: float,
+    shade: float,
+}
+
+// A label in the plot. align: -1 starts at x, 0 centred, 1 ends at x. valign: -1 above y,
+// 0 centred, 1 below.
+export struct ChartNote {
+    x: float,
+    y: float,
+    text: string,
+    align: int,
+    valign: int,
+    series: int,
+}
+
+// A legend or summary entry with a swatch (a short line when `line`).
+export struct ChartKey {
+    name: string,
+    series: int,
+    line: bool,
 }
 
 // A pie slice: an SVG path on a 200 × 200 box.

@@ -18,22 +18,27 @@ import "fonts/JetBrainsMonoNL-Regular.ttf";
 import "fonts/JetBrainsMonoNL-Medium.ttf";
 import "fonts/JetBrainsMonoNL-Italic.ttf";
 
-import { Theme, Metrics } from "theme.slint";
+import { Palette } from "std-widgets.slint";
+import { Theme, Metrics, Prefs, SettingsFind, EditorWrap, PaletteStore, DragText, CellPreview, GridHelp, RecordStore, RecordField } from "theme.slint";
+export { Prefs, SettingsFind, EditorWrap, PaletteStore, DragText, CellPreview, GridHelp, RecordStore }
 import { Keys } from "keys.slint";
+import { Icon } from "components/icon.slint";
+import { AppButton } from "components/app_button.slint";
 export { Keys }
-import { ProfileStore, VectorStore, PivotStore, SelectionStore } from "stores.slint";
-export { ProfileStore, VectorStore, PivotStore, SelectionStore }
+import { ProfileStore, VectorStore, PivotStore, SelectionStore, ChartStore } from "stores.slint";
+export { ProfileStore, VectorStore, PivotStore, SelectionStore, ChartStore }
 import {
     ServerRow, TreeRow, Property, SqlLayer, GridColumn, GridCell, GridRow, MessageRow, ResultPart, ChartBar, ChartPoint, ChartTick, ChartSlice, HistoryRow,
     PlanRow, QueryTabRow, CompletionRow, DesignColumn, DesignIndex, InspectorSection,
     SecRole, SecMember, SecGrantRow, SecTable, SecPolicy, MonTile, MonDb, MonXact,
     DetailTab, DetailRow, DetailSection, ErdColumn, ErdBox, NotifyRow, ImportColumn,
-    ProfileBar, ProfileCard, CorrCell, CorrRow, VectorColumn
+    ProfileBar, ProfileCard, CorrCell, CorrRow, VectorColumn, PaletteItem, DesignFk, CompareRow
 } from "models.slint";
 import { ImportDialog } from "views/import_dialog.slint";
 import { PromptDialog } from "views/prompt_dialog.slint";
 import { SettingsView } from "views/settings.slint";
 import { DiagramView } from "views/diagram.slint";
+import { CompareView } from "views/compare.slint";
 import { MonitorView } from "views/monitor.slint";
 import { SecurityView } from "views/security.slint";
 import { TopBar } from "views/top_bar.slint";
@@ -53,6 +58,52 @@ export {
     ServerRow, TreeRow, Property, SqlLayer, GridColumn, GridCell, GridRow, MessageRow, ResultPart, HistoryRow, PlanRow,
     ChartBar, ChartPoint, ChartTick, ChartSlice, ProfileBar, ProfileCard, CorrCell, CorrRow, VectorColumn,
     QueryTabRow, CompletionRow, DesignColumn, DesignIndex, InspectorSection, Theme, Metrics
+}
+
+// The icon and keyboard shortcut beside each entry of the navigator's right-click menu.
+global MenuGlyph {
+    public pure function icon(label: string) -> string {
+        if (label == "Connect") { return "plug"; }
+        if (label == "Disconnect") { return "unplug"; }
+        if (label == "Reconnect") { return "reconnect"; }
+        if (label == "Edit server…" || label == "Edit structure…" || label == "Rename…") { return "pencil"; }
+        if (label == "Duplicate server…") { return "copy-all"; }
+        if (label == "Pin to top" || label == "Unpin") { return "star"; }
+        if (label == "New query here" || label == "Query in editor") { return "code"; }
+        if (label == "Browse data") { return "table"; }
+        if (label == "Details" || label == "Server details") { return "info"; }
+        if (label == "Import data…") { return "upload"; }
+        if (label == "Export as SQL…") { return "download"; }
+        if (label == "Show DDL" || label == "Open definition") { return "code"; }
+        if (label == "Refresh data" || label == "Refresh") { return "refresh"; }
+        if (label == "ER diagram") { return "network"; }
+        if (label == "Compare with…") { return "branch"; }
+        if (label == "Roles & security…" || label == "Privileges & policies…") { return "shield"; }
+        if (label == "Activity monitor") { return "monitor"; }
+        if (label == "Copy name" || label == "Copy column names") { return "copy"; }
+        if (label == "Drop…" || label == "Truncate…" || label == "Remove server…") { return "trash"; }
+        if (label == "New database…") { return "database"; }
+        if (label == "New schema…") { return "schema"; }
+        if (label == "New view…") { return "view"; }
+        if (label == "New table…" || label == "Duplicate…") { return "table"; }
+        if (label == "Add column…" || label == "Create") { return "plus"; }
+        if (label == "SQL Editor") { return "code"; }
+        if (label == "Analyze" || label == "Analyze all tables") { return "chart"; }
+        if (label == "Vacuum" || label == "Vacuum all tables") { return "archive"; }
+        if (label == "Reindex" || label == "Reindex database" || label == "Reindex schema") { return "index"; }
+        if (label == "Checkpoint") { return "commit"; }
+        return "settings";
+    }
+
+    public pure function key(label: string) -> string {
+        if (label == "Edit server…" || label == "Edit structure…") { return "F4"; }
+        if (label == "Rename…") { return "F2"; }
+        if (label == "Refresh") { return "F5"; }
+        if (label == "Drop…" || label == "Remove server…") { return "Delete"; }
+        if (label == "Copy name") { return Keys.mac ? "⌘C" : "Ctrl+C"; }
+        if (label == "Browse data") { return "Enter"; }
+        return "";
+    }
 }
 
 export component AppWindow inherits Window {
@@ -88,7 +139,25 @@ export component AppWindow inherits Window {
     in property <[string]> inspector-maintenance;
     // The right-click menu for the selected navigator row: actions, "-", maintenance.
     in property <[string]> context-actions;
+    // Which entries open a submenu, the y of each entry in the menu (px), and the menu's height.
+    in property <[bool]> context-subs;
+    in property <[float]> context-row-y;
+    in property <float> context-height;
+    // The entries of the submenu that is open.
+    in property <[string]> context-sub-items;
+    callback menu-open-sub(string);
+    // The open submenu: its parent's label, its row, and the entry the keyboard is on.
+    property <string> menu-sub: "";
+    property <int> menu-sub-row: -1;
+    property <int> menu-sub-hot: -1;
     property <bool> menu-open;
+    changed menu-open => {
+        self.menu-sub = "";
+        self.menu-sub-row = -1;
+        self.menu-sub-hot = -1;
+    }
+    property <length> menu-left: min(root.menu-x, root.width - 254px);
+    property <length> menu-top: min(root.menu-y, root.height - root.context-height * 1px - 4px);
     property <length> menu-x;
     property <length> menu-y;
 
@@ -106,29 +175,6 @@ export component AppWindow inherits Window {
     // Editor / results split on the Query screen, remembered in settings.json.
     in-out property <float> editor-share: 0.42;
     callback split-moved(float);
-    in property <[string]> chart-columns;
-    in property <string> chart-kind;
-    in property <int> chart-x;
-    in property <int> chart-y;
-    in property <string> chart-agg;
-    in property <[ChartBar]> chart-bars;
-    in property <[ChartPoint]> chart-points;
-    in property <string> chart-line;
-    in property <[ChartTick]> chart-x-ticks;
-    in property <[ChartTick]> chart-y-ticks;
-    in property <string> chart-x-title;
-    in property <string> chart-y-title;
-    in property <string> chart-note;
-    callback chart-opened();
-    callback chart-set(string, int, string);
-    callback chart-copy-data();
-    in property <int> chart-series;
-    in property <string> chart-order;
-    in property <int> chart-top;
-    in property <[ChartSlice]> chart-slices;
-    in property <[string]> chart-legend;
-    callback chart-export();
-    callback chart-copy();
     in property <string> json-text;
     in property <[PlanRow]> plan-rows;
     in property <[HistoryRow]> history;
@@ -162,6 +208,8 @@ export component AppWindow inherits Window {
     in property <bool> data-loading;
     in property <string> data-error;
     in-out property <string> data-filter;
+    // Which columns of the Data screen's table are foreign keys.
+    in property <[bool]> data-fk-columns;
     in-out property <int> data-selected-row: -1;
     in-out property <int> data-selected-col: -1;
     in property <bool> data-cell-open;
@@ -192,6 +240,10 @@ export component AppWindow inherits Window {
     in property <[DesignIndex]> design-indexes;
     in-out property <string> design-tab: "columns";
     callback design-index-field(int, string, string);
+    in property <[DesignFk]> design-fks;
+    callback design-fk-field(int, string, string);
+    callback design-add-fk();
+    callback design-remove-fk(int);
     callback design-index-unique(int, bool);
     callback design-add-index();
     callback design-remove-index(int);
@@ -257,6 +309,35 @@ export component AppWindow inherits Window {
     // The rail moved to another screen.
     callback screen-picked(string);
 
+    // Compare
+    in property <string> cmp-mode: "schema";
+    in property <[string]> cmp-databases;
+    in property <int> cmp-source: -1;
+    in property <int> cmp-target: -1;
+    in property <[string]> cmp-source-parts;
+    in property <[string]> cmp-target-parts;
+    in property <int> cmp-source-part: -1;
+    in property <int> cmp-target-part: -1;
+    in property <bool> cmp-source-loading;
+    in property <bool> cmp-target-loading;
+    in property <string> cmp-key;
+    in property <string> cmp-state;
+    in property <string> cmp-error;
+    in property <string> cmp-summary;
+    in property <[CompareRow]> cmp-rows;
+    in property <string> cmp-script;
+    in property <int> cmp-chosen;
+    callback cmp-pick-mode(string);
+    callback cmp-pick-side(bool, int);
+    callback cmp-pick-part(bool, int);
+    callback cmp-key-edited(string);
+    callback cmp-run();
+    callback cmp-swap();
+    callback cmp-toggle(int, bool);
+    callback cmp-toggle-all(bool);
+    callback cmp-open-script();
+    callback cmp-copy-script();
+
     // Import
     in property <bool> imp-open;
     in property <string> imp-table;
@@ -264,6 +345,9 @@ export component AppWindow inherits Window {
     in property <string> imp-summary;
     in property <bool> imp-json;
     in property <string> imp-delimiter;
+    in property <[string]> imp-sheets;
+    in property <string> imp-sheet;
+    callback imp-set-sheet(string);
     in property <bool> imp-header;
     in property <bool> imp-empty-null;
     in property <[ImportColumn]> imp-columns;
@@ -369,6 +453,13 @@ export component AppWindow inherits Window {
     in-out property <bool> draft-tls;
     in-out property <string> draft-ca-path;
     in-out property <string> draft-metrics;
+    in-out property <string> draft-folder;
+    in-out property <bool> draft-ssh-on;
+    in-out property <string> draft-ssh-host;
+    in-out property <string> draft-ssh-port;
+    in-out property <string> draft-ssh-user;
+    in-out property <string> draft-ssh-key;
+    in-out property <string> draft-ssh-password;
     in-out property <bool> server-form-open;
     in-out property <bool> draft-remember;
 
@@ -418,6 +509,7 @@ export component AppWindow inherits Window {
     callback txn(string);
     in property <[QueryTabRow]> query-tabs;
     callback tab-new();
+    callback favourite-save();
     callback tab-select(int);
     callback tab-close(int);
     callback grid-sort(int);
@@ -427,8 +519,32 @@ export component AppWindow inherits Window {
     // Column widths (drag a header edge, double-click to fit) and copying a cell.
     callback grid-column-resized(int, length);
     callback grid-column-fit(int);
+    // Row of the selected node in the navigator, for the keyboard's menu key; -1 for none.
+    in property <int> tree-selected-index: -1;
+    // The Settings category shown (the palette can open one directly).
+    in-out property <string> settings-section: "general";
+    // When a dialog, the palette or a menu closes, the keyboard goes back to the window, so
+    // shortcuts such as Ctrl+K keep working.
+    property <bool> overlay-open: PaletteStore.open || RecordStore.open || root.prompt-open || root.confirm-open || root.menu-open;
+    changed overlay-open => {
+        if (!self.overlay-open) {
+            app-keys.focus();
+        }
+    }
+    // The command palette's entries for the current search.
+    in property <[PaletteItem]> palette-items;
+    property <int> palette-hot: 0;
+    // Settings › Restore defaults.
+    callback settings-restore();
     // The theme was switched; Rust remembers it.
     callback theme-changed(bool);
+    // The operating system's colour scheme; the System theme follows it while running.
+    out property <bool> system-dark: Palette.color-scheme == ColorScheme.dark;
+    changed system-dark => {
+        if Prefs.theme == "system" {
+            Theme.dark = self.system-dark;
+        }
+    }
     callback grid-action(string, int, int, int, int);
     callback grid-paste(int, int, string);
     pure callback grid-col-at(length) -> int;
@@ -486,8 +602,19 @@ export component AppWindow inherits Window {
     callback data-cell-default();
     callback data-cell-revert();
 
+    in property <ServerRow> server-focus;
+    in property <int> server-focus-id: -1;
+    in property <string> server-summary;
+    in property <int> server-total;
+    callback server-filter(string, string);
+    callback focus-server(int);
+    callback server-new-query(int);
+    callback pick-form-file(string);
     callback edit-server(int);
     callback remove-server(int);
+    callback duplicate-server(int);
+    callback import-servers();
+    callback export-servers();
     callback connect-server(int);
     callback disconnect-server(int);
     callback save-server();
@@ -520,6 +647,7 @@ export component AppWindow inherits Window {
     in property <string> prompt-subtitle;
     in-out property <string> prompt-value;
     in property <string> prompt-check-label;
+    in property <string> prompt-label: "Name";
     in-out property <bool> prompt-checked;
     in property <string> prompt-accept-label;
     in property <string> prompt-error;
@@ -563,633 +691,691 @@ export component AppWindow inherits Window {
         // The object page already shows everything about its object; never show it twice.
         && !(root.screen == "datagrid" && root.selected-node == root.data-page-id);
 
-    VerticalLayout {
-        TopBar {
-            connection-label: root.connection-label;
-            connection-status: root.connection-status;
-            connected: root.connected;
-            env: root.connection-env;
-            vertical-stretch: 0;
-            open-connections => {
-                root.screen = "connections";
+    // Shortcuts that work wherever the keyboard is: keys the focused element does not use
+    // come up to here.
+    app-keys := FocusScope {
+        width: 100%;
+        height: 100%;
+        focus-on-click: false;
+        init => {
+            self.focus();
+        }
+        key-pressed(event) => {
+            if ((event.modifiers.control || event.modifiers.meta) && (event.text == "k" || event.text == "K")) {
+                PaletteStore.open = true;
+                return accept;
             }
-            inspector-visible: root.inspector-visible;
-            inspector-available: root.screen == "workspace" || root.screen == "datagrid" || root.screen == "designer";
-            toggle-inspector => {
-                root.inspector-visible = !root.inspector-visible;
-            }
+            return reject;
         }
 
-        HorizontalLayout {
-            ActivityBar {
-                screen: root.screen;
-                horizontal-stretch: 0;
-                pick(next) => {
-                    root.screen = next;
-                    root.screen-picked(next);
-                }
-            }
-
-            if root.show-tree: ObjectTree {
-                rows: root.tree-rows;
-                selected-id: root.selected-node;
-                filter <=> root.tree-filter;
-                pane-width <=> root.navigator-width;
-                horizontal-stretch: 0;
-                select(id) => {
-                    root.select-node(id);
-                }
-                key(k) => {
-                    root.tree-key(k);
-                }
-                context(id, x, y) => {
-                    root.select-node(id);
-                    root.menu-x = x;
-                    root.menu-y = y;
-                    root.menu-open = root.context-actions.length > 0;
-                }
-                toggle(id) => {
-                    root.toggle-node(id);
-                }
-                open(id) => {
-                    root.open-node(id);
-                }
-                filter-changed(text) => {
-                    root.filter-changed(text);
-                }
-                new-server => {
+        VerticalLayout {
+            TopBar {
+                connection-label: root.connection-label;
+                connection-status: root.connection-status;
+                connected: root.connected;
+                env: root.connection-env;
+                vertical-stretch: 0;
+                open-connections => {
                     root.screen = "connections";
-                    root.reset-form();
                 }
-                refresh => {
-                    root.refresh-tree();
-                }
-                collapse-all => {
-                    root.collapse-tree();
+                inspector-visible: root.inspector-visible;
+                inspector-available: root.screen == "workspace" || root.screen == "datagrid" || root.screen == "designer";
+                toggle-inspector => {
+                    root.inspector-visible = !root.inspector-visible;
                 }
             }
 
-            // Screen host. Every screen lives inside this one element rather than as a row
-            // of conditional siblings, so the row always has the same four children.
-            VerticalLayout {
-                if root.screen == "workspace": Workspace {
-                    layers: root.sql-layers;
-                    line-numbers: root.sql-line-numbers;
-                    sql-text <=> root.sql-text;
-                    columns: root.grid-columns;
-                    columns-width: root.grid-columns-width;
-                    rows: root.grid-rows;
-                    messages: root.messages;
-                    result-parts: root.result-parts;
-                    result-part: root.result-part;
-                    editor-share <=> root.editor-share;
-                    chart-columns: root.chart-columns;
-                    chart-kind: root.chart-kind;
-                    chart-x: root.chart-x;
-                    chart-y: root.chart-y;
-                    chart-agg: root.chart-agg;
-                    chart-bars: root.chart-bars;
-                    chart-points: root.chart-points;
-                    chart-line: root.chart-line;
-                    chart-x-ticks: root.chart-x-ticks;
-                    chart-y-ticks: root.chart-y-ticks;
-                    chart-x-title: root.chart-x-title;
-                    chart-y-title: root.chart-y-title;
-                    chart-note: root.chart-note;
-                    chart-opened => {
-                        root.chart-opened();
+            HorizontalLayout {
+                ActivityBar {
+                    screen: root.screen;
+                    horizontal-stretch: 0;
+                    pick(next) => {
+                        root.screen = next;
+                        root.screen-picked(next);
                     }
-                    chart-set(what, n, t) => {
-                        root.chart-set(what, n, t);
+                }
+
+                if root.show-tree: ObjectTree {
+                    rows: root.tree-rows;
+                    selected-id: root.selected-node;
+                    selected-index: root.tree-selected-index;
+                    filter <=> root.tree-filter;
+                    pane-width <=> root.navigator-width;
+                    horizontal-stretch: 0;
+                    select(id) => {
+                        root.select-node(id);
                     }
-                    chart-copy-data => {
-                        root.chart-copy-data();
+                    key(k) => {
+                        root.tree-key(k);
                     }
-                    chart-series: root.chart-series;
-                    chart-order: root.chart-order;
-                    chart-top: root.chart-top;
-                    chart-slices: root.chart-slices;
-                    chart-legend: root.chart-legend;
-                    chart-export => {
-                        root.chart-export();
+                    context(id, x, y) => {
+                        root.select-node(id);
+                        root.menu-x = x;
+                        root.menu-y = y;
+                        root.menu-open = root.context-actions.length > 0;
                     }
-                    chart-copy => {
-                        root.chart-copy();
+                    toggle(id) => {
+                        root.toggle-node(id);
                     }
-                    split-moved(share) => {
-                        root.split-moved(share);
+                    open(id) => {
+                        root.open-node(id);
                     }
-                    pick-part(i) => {
-                        root.pick-part(i);
+                    filter-changed(text) => {
+                        root.filter-changed(text);
                     }
-                    json-text: root.json-text;
-                    plan-rows: root.plan-rows;
-                    history: root.history;
-                    selected-row <=> root.grid-selected-row;
-                    selected-col <=> root.grid-selected-col;
-                    cell-open: root.cell-open;
-                    cell-column: root.cell-column;
-                    cell-kind: root.cell-kind;
-                    cell-value: root.cell-value;
-                    cell-null: root.cell-null;
-                    cell-draft <=> root.cell-draft;
-                    results-editable: root.results-editable;
-                    results-read-only: root.results-read-only;
-                    results-pending: root.results-pending;
-                    results-saving: root.results-saving;
-                    results-error: root.results-error;
-                    cell-staged: root.results-cell-staged;
-                    column-resized(c, w) => { root.grid-column-resized(c, w); }
-                    column-fit(c) => { root.grid-column-fit(c); }
-                    grid-action(n, r1, c1, r2, c2) => { root.grid-action(n, r1, c1, r2, c2); }
-                    paste-text(r, c, t) => { root.grid-paste(r, c, t); }
-                    col-at(x) => { return root.grid-col-at(x); }
-                    has-hidden: root.grid-has-hidden;
-                    anchor-row <=> root.grid-anchor-row;
-                    anchor-col <=> root.grid-anchor-col;
-                    cell-commit(r, c, t) => { root.grid-cell-commit(r, c, t); }
-                    cell-apply(t) => { root.grid-cell-apply(t); }
-                    cell-set-null => { root.grid-cell-set-null(); }
-                    cell-revert => { root.grid-cell-revert(); }
-                    save-results => { root.grid-save(); }
-                    discard-results => { root.grid-discard(); }
-                    sort(c) => {
-                        root.grid-sort(c);
-                    }
-                    cell(r, c) => {
-                        root.grid-cell(r, c);
-                    }
-                    close-cell => {
-                        root.grid-close-cell();
-                    }
-                    pick-history(i) => {
-                        root.pick-history(i);
-                    }
-                    notify-rows: root.notify-rows;
-                    notify-channels: root.notify-channels;
-                    notify-status: root.notify-status;
-                    notify-failed: root.notify-failed;
-                    notify-listen(c) => { root.notify-listen(c); }
-                    notify-unlisten(c) => { root.notify-unlisten(c); }
-                    notify-send(c, p) => { root.notify-send(c, p); }
-                    notify-clear => { root.notify-clear(); }
-                    tabs: root.query-tabs;
-                    find-open <=> root.find-open;
-                    find-replace <=> root.find-replace;
-                    find-text <=> root.find-text;
-                    replace-text <=> root.replace-text;
-                    find-case <=> root.find-case;
-                    find-status: root.find-status;
-                    select-end: root.select-end;
-                    reveal-line: root.reveal-line;
-                    reveal-col: root.reveal-col;
-                    reveal-serial: root.reveal-serial;
-                    find-changed(t, c) => { root.find-changed(t, c); }
-                    find-step(f) => { root.find-step(f); }
-                    replace-one => { root.replace-one(); }
-                    replace-all => { root.replace-all(); }
-                    format-sql => { root.format-sql(); }
-                    file-open => {
-                        root.file-open();
-                    }
-                    file-save => {
-                        root.file-save();
-                    }
-                    file-save-as => {
-                        root.file-save-as();
-                    }
-                    tab-new => {
-                        root.tab-new();
-                    }
-                    tab-select(id) => {
-                        root.tab-select(id);
-                    }
-                    tab-close(id) => {
-                        root.tab-close(id);
-                    }
-                    copy-row => {
-                        root.copy-row();
-                    }
-                    copy-all => {
-                        root.copy-all();
-                    }
-                    export => {
-                        root.export-result();
-                    }
-                    target-label: root.target-label;
-                    has-target: root.has-target;
-                    running: root.running;
-                    txn-state: root.txn-state;
-                    result-summary: root.result-summary;
-                    rows-note: root.rows-note;
-                    has-error: root.has-error;
-                    result-tab <=> root.result-tab;
-                    caret-moved(at) => {
-                        root.sql-caret(at);
-                    }
-                    edited(text, caret) => {
-                        root.sql-edited(text, caret);
-                    }
-                    completions: root.completions;
-                    completion-index <=> root.completion-index;
-                    completion-line: root.completion-line;
-                    completion-col: root.completion-col;
-                    caret-target: root.caret-target;
-                    caret-serial: root.caret-serial;
-                    complete-request(text, caret) => {
-                        root.complete-request(text, caret);
-                    }
-                    complete-accept(i) => {
-                        root.complete-accept(i);
-                    }
-                    complete-cancel => {
-                        root.complete-cancel();
-                    }
-                    run => {
-                        root.run-script();
-                    }
-                    explain(c, a) => {
-                        root.explain-current(c, a);
-                    }
-                    run-current(c, a) => {
-                        root.run-current(c, a);
-                    }
-                    stop => {
-                        root.stop-script();
-                    }
-                    txn(statement) => {
-                        root.txn(statement);
-                    }
-                    open-servers => {
+                    new-server => {
                         root.screen = "connections";
-                    }
-                }
-
-                if root.screen == "datagrid": DataView {
-                    import => {
-                        root.data-import();
-                    }
-                    tabs: root.data-tabs;
-                    tab: root.data-tab;
-                    section: root.data-section;
-                    pick-tab(id) => {
-                        root.data-pick-tab(id);
-                    }
-                    copy-code(code) => {
-                        root.copy-text(code);
-                    }
-                    open-code(code) => {
-                        root.data-open-code(code);
-                    }
-                    object-label: root.data-object-label;
-                    object-kind: root.data-object-kind;
-                    target-label: root.data-target-label;
-                    columns: root.data-columns;
-                    columns-width: root.data-columns-width;
-                    rows: root.data-rows;
-                    first-row: root.data-first-row;
-                    range-label: root.data-range-label;
-                    can-prev: root.data-can-prev;
-                    can-next: root.data-can-next;
-                    loading: root.data-loading;
-                    error: root.data-error;
-                    filter <=> root.data-filter;
-                    selected-row <=> root.data-selected-row;
-                    selected-col <=> root.data-selected-col;
-                    cell-open: root.data-cell-open;
-                    cell-column: root.data-cell-column;
-                    cell-kind: root.data-cell-kind;
-                    cell-value: root.data-cell-value;
-                    cell-null: root.data-cell-null;
-                    editable: root.data-editable;
-                    read-only-reason: root.data-read-only-reason;
-                    pending: root.data-pending;
-                    saving: root.data-saving;
-                    cell-new-row: root.data-cell-new-row;
-                    cell-staged: root.data-cell-staged;
-                    cell-draft <=> root.data-cell-draft;
-                    add-row => {
-                        root.data-add-row();
-                    }
-                    copy-row => {
-                        root.data-copy-row();
-                    }
-                    export => {
-                        root.data-export();
-                    }
-                    sample: root.data-sample;
-                    pick-sample(p) => {
-                        root.data-pick-sample(p);
-                    }
-                    delete-row(a, b) => {
-                        root.data-delete-row(a, b);
-                    }
-                    discard => {
-                        root.data-discard();
-                    }
-                    save => {
-                        root.data-save();
-                    }
-                    cell-apply(text) => {
-                        root.data-cell-apply(text);
-                    }
-                    cell-commit(r, c, text) => {
-                        root.data-cell-commit(r, c, text);
-                    }
-                    cell-set-null => {
-                        root.data-cell-set-null();
-                    }
-                    cell-default => {
-                        root.data-cell-default();
-                    }
-                    cell-revert => {
-                        root.data-cell-revert();
-                    }
-                    column-resized(c, w) => { root.data-column-resized(c, w); }
-                    column-fit(c) => { root.data-column-fit(c); }
-                    grid-action(n, r1, c1, r2, c2) => { root.data-grid-action(n, r1, c1, r2, c2); }
-                    paste-text(r, c, t) => { root.data-paste(r, c, t); }
-                    col-at(x) => { return root.data-col-at(x); }
-                    has-hidden: root.data-has-hidden;
-                    anchor-row <=> root.data-anchor-row;
-                    anchor-col <=> root.data-anchor-col;
-                    sort(c) => {
-                        root.data-sort(c);
-                    }
-                    cell(r, c) => {
-                        root.data-cell(r, c);
-                    }
-                    close-cell => {
-                        root.data-close-cell();
-                    }
-                    apply-filter(text) => {
-                        root.data-apply-filter(text);
-                    }
-                    prev-page => {
-                        root.data-prev();
-                    }
-                    next-page => {
-                        root.data-next();
-                    }
-                    reload => {
-                        root.data-reload();
-                    }
-                    open-in-query => {
-                        root.data-open-in-query();
-                    }
-                }
-
-                if root.screen == "designer": Designer {
-                    // A selected table is one click from being edited.
-                    suggest-table: root.selected-node != "" && root.inspector-kind == "table" ? root.inspector-title : "";
-                    edit-suggested => {
-                        root.inspector-action("Edit structure…");
-                    }
-                    mode: root.design-mode;
-                    original-name: root.design-original;
-                    target-label: root.design-target;
-                    schema <=> root.design-schema;
-                    table-name <=> root.design-name;
-                    columns: root.design-columns;
-                    selected <=> root.design-selected;
-                    ddl: root.design-ddl;
-                    problem: root.design-problem;
-                    has-changes: root.design-has-changes;
-                    applying: root.design-applying;
-                    has-target: root.has-target;
-                    indexes: root.design-indexes;
-                    tab <=> root.design-tab;
-                    index-edited(i, field, value) => {
-                        root.design-index-field(i, field, value);
-                    }
-                    index-unique(i, on) => {
-                        root.design-index-unique(i, on);
-                    }
-                    add-index => {
-                        root.design-add-index();
-                    }
-                    remove-index(i) => {
-                        root.design-remove-index(i);
-                    }
-                    new-table => {
-                        root.design-new();
-                    }
-                    renamed(schema, name) => {
-                        root.design-renamed(schema, name);
-                    }
-                    field-edited(i, field, value) => {
-                        root.design-field(i, field, value);
-                    }
-                    flag-toggled(i, flag, on) => {
-                        root.design-flag(i, flag, on);
-                    }
-                    add-column => {
-                        root.design-add();
-                    }
-                    remove-column(i) => {
-                        root.design-remove(i);
-                    }
-                    set-type(type) => {
-                        root.design-set-type(root.design-selected, type);
-                    }
-                    apply => {
-                        root.design-apply();
-                    }
-                    reset => {
-                        root.design-reset();
-                    }
-                }
-
-                if root.screen == "diagram": DiagramView {
-                    state: root.erd-state;
-                    error: root.erd-error;
-                    target-label: root.erd-target;
-                    summary: root.erd-summary;
-                    boxes: root.erd-boxes;
-                    edges: root.erd-edges;
-                    hot-edges: root.erd-hot-edges;
-                    canvas-w: root.erd-canvas-w;
-                    canvas-h: root.erd-canvas-h;
-                    schemas: root.erd-schemas;
-                    schema: root.erd-schema;
-                    zoom <=> root.erd-zoom;
-                    search <=> root.erd-search;
-                    pick-schema(s) => { root.erd-pick-schema(s); }
-                    select(i) => { root.erd-select(i); }
-                    open(i) => { root.erd-open(i); }
-                    drag(i, dx, dy) => { root.erd-drag(i, dx, dy); }
-                    relayout => { root.erd-relayout(); }
-                    export-svg => { root.erd-export(); }
-                    searched(t) => { root.erd-searched(t); }
-                    reload => { root.erd-reload(); }
-                }
-
-                if root.screen == "monitor": MonitorView {
-                    state: root.mon-state;
-                    server: root.mon-server;
-                    endpoint: root.mon-endpoint;
-                    error: root.mon-error;
-                    paused: root.mon-paused;
-                    stale: root.mon-stale;
-                    updated: root.mon-updated;
-                    tiles: root.mon-tiles;
-                    totals: root.mon-totals;
-                    databases: root.mon-databases;
-                    backup-last: root.mon-backup-last;
-                    backup-detail: root.mon-backup-detail;
-                    backup-alert: root.mon-backup-alert;
-                    xacts: root.mon-xacts;
-                    xacts-note: root.mon-xacts-note;
-                    xacts-database: root.mon-xacts-database;
-                    toggle-pause => { root.mon-toggle-pause(); }
-                    edit-endpoint => { root.mon-edit-endpoint(); }
-                    retry => { root.mon-retry(); }
-                    refresh-xacts => { root.mon-refresh-xacts(); }
-                    xact(i, action) => { root.mon-xact(i, action); }
-                }
-
-                if root.screen == "security": SecurityView {
-                    state: root.sec-state;
-                    error: root.sec-error;
-                    target-label: root.sec-target;
-                    notes: root.sec-notes;
-                    roles-editable: root.sec-roles-editable;
-                    rls-editable: root.sec-rls-editable;
-                    tab <=> root.sec-tab;
-                    role-tab <=> root.sec-role-tab;
-                    roles: root.sec-roles;
-                    role-selected: root.sec-role-selected;
-                    role-name: root.sec-role-name;
-                    role-pseudo: root.sec-role-pseudo;
-                    role-new: root.sec-role-new;
-                    role-dropped: root.sec-role-dropped;
-                    flags: root.sec-flags;
-                    flags-changed: root.sec-flags-changed;
-                    member-of: root.sec-member-of;
-                    can-join: root.sec-can-join;
-                    members: root.sec-members;
-                    privileges: root.sec-privileges;
-                    grants: root.sec-grants;
-                    tables: root.sec-tables;
-                    table-selected: root.sec-table-selected;
-                    table-label: root.sec-table-label;
-                    policy-allowed: root.sec-policy-allowed;
-                    policy-blocked: root.sec-policy-blocked;
-                    policies: root.sec-policies;
-                    ddl: root.sec-ddl;
-                    problem: root.sec-problem;
-                    has-changes: root.sec-has-changes;
-                    applying: root.sec-applying;
-                    refresh => { root.sec-refresh(); }
-                    revert => { root.sec-revert(); }
-                    apply => { root.sec-apply(); }
-                    select-role(i) => { root.sec-select-role(i); }
-                    new-role(name) => { root.sec-new-role(name); }
-                    drop-role => { root.sec-drop-role(); }
-                    flag(i, on) => { root.sec-flag(i, on); }
-                    join(r) => { root.sec-join(r); }
-                    leave(r) => { root.sec-leave(r); }
-                    admin(r, on) => { root.sec-admin(r, on); }
-                    grant-cycle(r, c) => { root.sec-grant-cycle(r, c); }
-                    grant-row(r) => { root.sec-grant-row(r); }
-                    grant-column(c) => { root.sec-grant-column(c); }
-                    select-table(i) => { root.sec-select-table(i); }
-                    rls(i, on) => { root.sec-rls(i, on); }
-                    add-policy => { root.sec-add-policy(); }
-                    remove-policy(i) => { root.sec-remove-policy(i); }
-                    policy-field(i, f, v) => { root.sec-policy-field(i, f, v); }
-                }
-
-                if root.screen == "settings": SettingsView {
-                    page-size <=> root.setting-page-size;
-                    details-panel <=> root.setting-details;
-                    result-rows <=> root.setting-result-rows;
-                    history <=> root.setting-history;
-                    version: root.about-version;
-                    driver: root.about-driver;
-                    folder: root.about-folder;
-                    copy(text) => {
-                        root.copy-text(text);
-                    }
-                    changed => {
-                        root.settings-changed();
-                    }
-                }
-
-                if root.screen == "connections": ConnectionManager {
-                    servers: root.servers;
-                    selected-id: root.selected-id;
-                    editing: root.editing;
-                    form-open <=> root.server-form-open;
-                    test-state: root.test-state;
-                    test-message: root.test-message;
-                    form-error: root.form-error;
-                    draft-name <=> root.draft-name;
-                    draft-host <=> root.draft-host;
-                    draft-port <=> root.draft-port;
-                    draft-user <=> root.draft-user;
-                    draft-password <=> root.draft-password;
-                    draft-database <=> root.draft-database;
-                    draft-env <=> root.draft-env;
-                    draft-tls <=> root.draft-tls;
-                    draft-ca-path <=> root.draft-ca-path;
-                    draft-metrics <=> root.draft-metrics;
-                    draft-remember <=> root.draft-remember;
-                    edit(id) => {
-                        root.edit-server(id);
-                    }
-                    remove(id) => {
-                        root.remove-server(id);
-                    }
-                    connect(id) => {
-                        root.connect-server(id);
-                    }
-                    disconnect(id) => {
-                        root.disconnect-server(id);
-                    }
-                    save => {
-                        root.save-server();
-                    }
-                    test => {
-                        root.test-connection();
-                    }
-                    reset => {
                         root.reset-form();
                     }
-                    draft-changed => {
-                        root.draft-changed();
+                    refresh => {
+                        root.refresh-tree();
+                    }
+                    collapse-all => {
+                        root.collapse-tree();
+                    }
+                }
+
+                // Screen host. Every screen lives inside this one element rather than as a row
+                // of conditional siblings, so the row always has the same four children.
+                VerticalLayout {
+                    if root.screen == "workspace": Workspace {
+                        layers: root.sql-layers;
+                        line-numbers: root.sql-line-numbers;
+                        sql-text <=> root.sql-text;
+                        columns: root.grid-columns;
+                        columns-width: root.grid-columns-width;
+                        rows: root.grid-rows;
+                        messages: root.messages;
+                        result-parts: root.result-parts;
+                        result-part: root.result-part;
+                        editor-share <=> root.editor-share;
+                        split-moved(share) => {
+                            root.split-moved(share);
+                        }
+                        pick-part(i) => {
+                            root.pick-part(i);
+                        }
+                        json-text: root.json-text;
+                        plan-rows: root.plan-rows;
+                        history: root.history;
+                        selected-row <=> root.grid-selected-row;
+                        selected-col <=> root.grid-selected-col;
+                        cell-open: root.cell-open;
+                        cell-column: root.cell-column;
+                        cell-kind: root.cell-kind;
+                        cell-value: root.cell-value;
+                        cell-null: root.cell-null;
+                        cell-draft <=> root.cell-draft;
+                        results-editable: root.results-editable;
+                        results-read-only: root.results-read-only;
+                        results-pending: root.results-pending;
+                        results-saving: root.results-saving;
+                        results-error: root.results-error;
+                        cell-staged: root.results-cell-staged;
+                        column-resized(c, w) => { root.grid-column-resized(c, w); }
+                        column-fit(c) => { root.grid-column-fit(c); }
+                        grid-action(n, r1, c1, r2, c2) => { root.grid-action(n, r1, c1, r2, c2); }
+                        paste-text(r, c, t) => { root.grid-paste(r, c, t); }
+                        col-at(x) => { return root.grid-col-at(x); }
+                        has-hidden: root.grid-has-hidden;
+                        anchor-row <=> root.grid-anchor-row;
+                        anchor-col <=> root.grid-anchor-col;
+                        cell-commit(r, c, t) => { root.grid-cell-commit(r, c, t); }
+                        cell-apply(t) => { root.grid-cell-apply(t); }
+                        cell-set-null => { root.grid-cell-set-null(); }
+                        cell-revert => { root.grid-cell-revert(); }
+                        save-results => { root.grid-save(); }
+                        discard-results => { root.grid-discard(); }
+                        sort(c) => {
+                            root.grid-sort(c);
+                        }
+                        cell(r, c) => {
+                            root.grid-cell(r, c);
+                        }
+                        close-cell => {
+                            root.grid-close-cell();
+                        }
+                        pick-history(i) => {
+                            root.pick-history(i);
+                        }
+                        notify-rows: root.notify-rows;
+                        notify-channels: root.notify-channels;
+                        notify-status: root.notify-status;
+                        notify-failed: root.notify-failed;
+                        notify-listen(c) => { root.notify-listen(c); }
+                        notify-unlisten(c) => { root.notify-unlisten(c); }
+                        notify-send(c, p) => { root.notify-send(c, p); }
+                        notify-clear => { root.notify-clear(); }
+                        tabs: root.query-tabs;
+                        find-open <=> root.find-open;
+                        find-replace <=> root.find-replace;
+                        find-text <=> root.find-text;
+                        replace-text <=> root.replace-text;
+                        find-case <=> root.find-case;
+                        find-status: root.find-status;
+                        select-end: root.select-end;
+                        reveal-line: root.reveal-line;
+                        reveal-col: root.reveal-col;
+                        reveal-serial: root.reveal-serial;
+                        find-changed(t, c) => { root.find-changed(t, c); }
+                        find-step(f) => { root.find-step(f); }
+                        replace-one => { root.replace-one(); }
+                        replace-all => { root.replace-all(); }
+                        format-sql => { root.format-sql(); }
+                        file-open => {
+                            root.file-open();
+                        }
+                        favourite-save => {
+                            root.favourite-save();
+                        }
+                        file-save => {
+                            root.file-save();
+                        }
+                        file-save-as => {
+                            root.file-save-as();
+                        }
+                        tab-new => {
+                            root.tab-new();
+                        }
+                        tab-select(id) => {
+                            root.tab-select(id);
+                        }
+                        tab-close(id) => {
+                            root.tab-close(id);
+                        }
+                        copy-row => {
+                            root.copy-row();
+                        }
+                        copy-all => {
+                            root.copy-all();
+                        }
+                        export => {
+                            root.export-result();
+                        }
+                        target-label: root.target-label;
+                        has-target: root.has-target;
+                        running: root.running;
+                        txn-state: root.txn-state;
+                        result-summary: root.result-summary;
+                        rows-note: root.rows-note;
+                        has-error: root.has-error;
+                        result-tab <=> root.result-tab;
+                        caret-moved(at) => {
+                            root.sql-caret(at);
+                        }
+                        edited(text, caret) => {
+                            root.sql-edited(text, caret);
+                        }
+                        completions: root.completions;
+                        completion-index <=> root.completion-index;
+                        completion-line: root.completion-line;
+                        completion-col: root.completion-col;
+                        caret-target: root.caret-target;
+                        caret-serial: root.caret-serial;
+                        complete-request(text, caret) => {
+                            root.complete-request(text, caret);
+                        }
+                        complete-accept(i) => {
+                            root.complete-accept(i);
+                        }
+                        complete-cancel => {
+                            root.complete-cancel();
+                        }
+                        run => {
+                            root.run-script();
+                        }
+                        explain(c, a) => {
+                            root.explain-current(c, a);
+                        }
+                        run-current(c, a) => {
+                            root.run-current(c, a);
+                        }
+                        stop => {
+                            root.stop-script();
+                        }
+                        txn(statement) => {
+                            root.txn(statement);
+                        }
+                        open-servers => {
+                            root.screen = "connections";
+                        }
+                    }
+
+                    if root.screen == "datagrid": DataView {
+                        import => {
+                            root.data-import();
+                        }
+                        tabs: root.data-tabs;
+                        tab: root.data-tab;
+                        section: root.data-section;
+                        pick-tab(id) => {
+                            root.data-pick-tab(id);
+                        }
+                        copy-code(code) => {
+                            root.copy-text(code);
+                        }
+                        open-code(code) => {
+                            root.data-open-code(code);
+                        }
+                        object-label: root.data-object-label;
+                        object-kind: root.data-object-kind;
+                        target-label: root.data-target-label;
+                        columns: root.data-columns;
+                        columns-width: root.data-columns-width;
+                        rows: root.data-rows;
+                        first-row: root.data-first-row;
+                        range-label: root.data-range-label;
+                        can-prev: root.data-can-prev;
+                        can-next: root.data-can-next;
+                        loading: root.data-loading;
+                        error: root.data-error;
+                        filter <=> root.data-filter;
+                        fk-columns: root.data-fk-columns;
+                        selected-row <=> root.data-selected-row;
+                        selected-col <=> root.data-selected-col;
+                        cell-open: root.data-cell-open;
+                        cell-column: root.data-cell-column;
+                        cell-kind: root.data-cell-kind;
+                        cell-value: root.data-cell-value;
+                        cell-null: root.data-cell-null;
+                        editable: root.data-editable;
+                        read-only-reason: root.data-read-only-reason;
+                        pending: root.data-pending;
+                        saving: root.data-saving;
+                        cell-new-row: root.data-cell-new-row;
+                        cell-staged: root.data-cell-staged;
+                        cell-draft <=> root.data-cell-draft;
+                        add-row => {
+                            root.data-add-row();
+                        }
+                        copy-row => {
+                            root.data-copy-row();
+                        }
+                        export => {
+                            root.data-export();
+                        }
+                        sample: root.data-sample;
+                        pick-sample(p) => {
+                            root.data-pick-sample(p);
+                        }
+                        delete-row(a, b) => {
+                            root.data-delete-row(a, b);
+                        }
+                        discard => {
+                            root.data-discard();
+                        }
+                        save => {
+                            root.data-save();
+                        }
+                        cell-apply(text) => {
+                            root.data-cell-apply(text);
+                        }
+                        cell-commit(r, c, text) => {
+                            root.data-cell-commit(r, c, text);
+                        }
+                        cell-set-null => {
+                            root.data-cell-set-null();
+                        }
+                        cell-default => {
+                            root.data-cell-default();
+                        }
+                        cell-revert => {
+                            root.data-cell-revert();
+                        }
+                        column-resized(c, w) => { root.data-column-resized(c, w); }
+                        column-fit(c) => { root.data-column-fit(c); }
+                        grid-action(n, r1, c1, r2, c2) => { root.data-grid-action(n, r1, c1, r2, c2); }
+                        paste-text(r, c, t) => { root.data-paste(r, c, t); }
+                        col-at(x) => { return root.data-col-at(x); }
+                        has-hidden: root.data-has-hidden;
+                        anchor-row <=> root.data-anchor-row;
+                        anchor-col <=> root.data-anchor-col;
+                        sort(c) => {
+                            root.data-sort(c);
+                        }
+                        cell(r, c) => {
+                            root.data-cell(r, c);
+                        }
+                        close-cell => {
+                            root.data-close-cell();
+                        }
+                        apply-filter(text) => {
+                            root.data-apply-filter(text);
+                        }
+                        prev-page => {
+                            root.data-prev();
+                        }
+                        next-page => {
+                            root.data-next();
+                        }
+                        reload => {
+                            root.data-reload();
+                        }
+                        open-in-query => {
+                            root.data-open-in-query();
+                        }
+                    }
+
+                    if root.screen == "designer": Designer {
+                        // A selected table is one click from being edited.
+                        suggest-table: root.selected-node != "" && root.inspector-kind == "table" ? root.inspector-title : "";
+                        edit-suggested => {
+                            root.inspector-action("Edit structure…");
+                        }
+                        mode: root.design-mode;
+                        original-name: root.design-original;
+                        target-label: root.design-target;
+                        schema <=> root.design-schema;
+                        table-name <=> root.design-name;
+                        columns: root.design-columns;
+                        selected <=> root.design-selected;
+                        ddl: root.design-ddl;
+                        problem: root.design-problem;
+                        has-changes: root.design-has-changes;
+                        applying: root.design-applying;
+                        has-target: root.has-target;
+                        indexes: root.design-indexes;
+                        fks: root.design-fks;
+                        fk-edited(i, field, value) => {
+                            root.design-fk-field(i, field, value);
+                        }
+                        add-fk => {
+                            root.design-add-fk();
+                        }
+                        remove-fk(i) => {
+                            root.design-remove-fk(i);
+                        }
+                        tab <=> root.design-tab;
+                        index-edited(i, field, value) => {
+                            root.design-index-field(i, field, value);
+                        }
+                        index-unique(i, on) => {
+                            root.design-index-unique(i, on);
+                        }
+                        add-index => {
+                            root.design-add-index();
+                        }
+                        remove-index(i) => {
+                            root.design-remove-index(i);
+                        }
+                        new-table => {
+                            root.design-new();
+                        }
+                        renamed(schema, name) => {
+                            root.design-renamed(schema, name);
+                        }
+                        field-edited(i, field, value) => {
+                            root.design-field(i, field, value);
+                        }
+                        flag-toggled(i, flag, on) => {
+                            root.design-flag(i, flag, on);
+                        }
+                        add-column => {
+                            root.design-add();
+                        }
+                        remove-column(i) => {
+                            root.design-remove(i);
+                        }
+                        set-type(type) => {
+                            root.design-set-type(root.design-selected, type);
+                        }
+                        apply => {
+                            root.design-apply();
+                        }
+                        reset => {
+                            root.design-reset();
+                        }
+                    }
+
+                    if root.screen == "diagram": DiagramView {
+                        state: root.erd-state;
+                        error: root.erd-error;
+                        target-label: root.erd-target;
+                        summary: root.erd-summary;
+                        boxes: root.erd-boxes;
+                        edges: root.erd-edges;
+                        hot-edges: root.erd-hot-edges;
+                        canvas-w: root.erd-canvas-w;
+                        canvas-h: root.erd-canvas-h;
+                        schemas: root.erd-schemas;
+                        schema: root.erd-schema;
+                        zoom <=> root.erd-zoom;
+                        search <=> root.erd-search;
+                        pick-schema(s) => { root.erd-pick-schema(s); }
+                        select(i) => { root.erd-select(i); }
+                        open(i) => { root.erd-open(i); }
+                        drag(i, dx, dy) => { root.erd-drag(i, dx, dy); }
+                        relayout => { root.erd-relayout(); }
+                        export-svg => { root.erd-export(); }
+                        searched(t) => { root.erd-searched(t); }
+                        reload => { root.erd-reload(); }
+                    }
+
+                    if root.screen == "monitor": MonitorView {
+                        state: root.mon-state;
+                        server: root.mon-server;
+                        endpoint: root.mon-endpoint;
+                        error: root.mon-error;
+                        paused: root.mon-paused;
+                        stale: root.mon-stale;
+                        updated: root.mon-updated;
+                        tiles: root.mon-tiles;
+                        totals: root.mon-totals;
+                        databases: root.mon-databases;
+                        backup-last: root.mon-backup-last;
+                        backup-detail: root.mon-backup-detail;
+                        backup-alert: root.mon-backup-alert;
+                        xacts: root.mon-xacts;
+                        xacts-note: root.mon-xacts-note;
+                        xacts-database: root.mon-xacts-database;
+                        toggle-pause => { root.mon-toggle-pause(); }
+                        edit-endpoint => { root.mon-edit-endpoint(); }
+                        retry => { root.mon-retry(); }
+                        refresh-xacts => { root.mon-refresh-xacts(); }
+                        xact(i, action) => { root.mon-xact(i, action); }
+                    }
+
+                    if root.screen == "compare": CompareView {
+                        mode: root.cmp-mode;
+                        databases: root.cmp-databases;
+                        source: root.cmp-source;
+                        target: root.cmp-target;
+                        source-parts: root.cmp-source-parts;
+                        target-parts: root.cmp-target-parts;
+                        source-part: root.cmp-source-part;
+                        target-part: root.cmp-target-part;
+                        source-loading: root.cmp-source-loading;
+                        target-loading: root.cmp-target-loading;
+                        key: root.cmp-key;
+                        state: root.cmp-state;
+                        error: root.cmp-error;
+                        summary: root.cmp-summary;
+                        rows: root.cmp-rows;
+                        script: root.cmp-script;
+                        chosen: root.cmp-chosen;
+                        pick-mode(m) => { root.cmp-pick-mode(m); }
+                        pick-side(src, i) => { root.cmp-pick-side(src, i); }
+                        pick-part(src, i) => { root.cmp-pick-part(src, i); }
+                        key-edited(k) => { root.cmp-key-edited(k); }
+                        compare => { root.cmp-run(); }
+                        swap => { root.cmp-swap(); }
+                        toggle(i, on) => { root.cmp-toggle(i, on); }
+                        toggle-all(on) => { root.cmp-toggle-all(on); }
+                        open-script => { root.cmp-open-script(); }
+                        copy-script => { root.cmp-copy-script(); }
+                    }
+
+                    if root.screen == "security": SecurityView {
+                        state: root.sec-state;
+                        error: root.sec-error;
+                        target-label: root.sec-target;
+                        notes: root.sec-notes;
+                        roles-editable: root.sec-roles-editable;
+                        rls-editable: root.sec-rls-editable;
+                        tab <=> root.sec-tab;
+                        role-tab <=> root.sec-role-tab;
+                        roles: root.sec-roles;
+                        role-selected: root.sec-role-selected;
+                        role-name: root.sec-role-name;
+                        role-pseudo: root.sec-role-pseudo;
+                        role-new: root.sec-role-new;
+                        role-dropped: root.sec-role-dropped;
+                        flags: root.sec-flags;
+                        flags-changed: root.sec-flags-changed;
+                        member-of: root.sec-member-of;
+                        can-join: root.sec-can-join;
+                        members: root.sec-members;
+                        privileges: root.sec-privileges;
+                        grants: root.sec-grants;
+                        tables: root.sec-tables;
+                        table-selected: root.sec-table-selected;
+                        table-label: root.sec-table-label;
+                        policy-allowed: root.sec-policy-allowed;
+                        policy-blocked: root.sec-policy-blocked;
+                        policies: root.sec-policies;
+                        ddl: root.sec-ddl;
+                        problem: root.sec-problem;
+                        has-changes: root.sec-has-changes;
+                        applying: root.sec-applying;
+                        refresh => { root.sec-refresh(); }
+                        revert => { root.sec-revert(); }
+                        apply => { root.sec-apply(); }
+                        select-role(i) => { root.sec-select-role(i); }
+                        new-role(name) => { root.sec-new-role(name); }
+                        drop-role => { root.sec-drop-role(); }
+                        flag(i, on) => { root.sec-flag(i, on); }
+                        join(r) => { root.sec-join(r); }
+                        leave(r) => { root.sec-leave(r); }
+                        admin(r, on) => { root.sec-admin(r, on); }
+                        grant-cycle(r, c) => { root.sec-grant-cycle(r, c); }
+                        grant-row(r) => { root.sec-grant-row(r); }
+                        grant-column(c) => { root.sec-grant-column(c); }
+                        select-table(i) => { root.sec-select-table(i); }
+                        rls(i, on) => { root.sec-rls(i, on); }
+                        add-policy => { root.sec-add-policy(); }
+                        remove-policy(i) => { root.sec-remove-policy(i); }
+                        policy-field(i, f, v) => { root.sec-policy-field(i, f, v); }
+                    }
+
+                    if root.screen == "settings": SettingsView {
+                        section <=> root.settings-section;
+                        page-size <=> root.setting-page-size;
+                        details-panel <=> root.setting-details;
+                        result-rows <=> root.setting-result-rows;
+                        history <=> root.setting-history;
+                        version: root.about-version;
+                        driver: root.about-driver;
+                        folder: root.about-folder;
+                        system-dark: root.system-dark;
+                        restore => { root.settings-restore(); }
+                        copy(text) => {
+                            root.copy-text(text);
+                        }
+                        changed => {
+                            root.settings-changed();
+                        }
+                    }
+
+                    if root.screen == "connections": ConnectionManager {
+                        servers: root.servers;
+                        total: root.server-total;
+                        summary: root.server-summary;
+                        current: root.server-focus;
+                        focus-id: root.server-focus-id;
+                        filter(text, env) => { root.server-filter(text, env); }
+                        focus-server(id) => { root.focus-server(id); }
+                        new-query(id) => { root.server-new-query(id); }
+                        pick-file(which) => { root.pick-form-file(which); }
+                        copy(text) => { root.copy-text(text); }
+                        selected-id: root.selected-id;
+                        editing: root.editing;
+                        form-open <=> root.server-form-open;
+                        test-state: root.test-state;
+                        test-message: root.test-message;
+                        form-error: root.form-error;
+                        draft-name <=> root.draft-name;
+                        draft-host <=> root.draft-host;
+                        draft-port <=> root.draft-port;
+                        draft-user <=> root.draft-user;
+                        draft-password <=> root.draft-password;
+                        draft-database <=> root.draft-database;
+                        draft-env <=> root.draft-env;
+                        draft-tls <=> root.draft-tls;
+                        draft-ca-path <=> root.draft-ca-path;
+                        draft-metrics <=> root.draft-metrics;
+                        draft-folder <=> root.draft-folder;
+                    draft-ssh-on <=> root.draft-ssh-on;
+                    draft-ssh-host <=> root.draft-ssh-host;
+                    draft-ssh-port <=> root.draft-ssh-port;
+                    draft-ssh-user <=> root.draft-ssh-user;
+                    draft-ssh-key <=> root.draft-ssh-key;
+                    draft-ssh-password <=> root.draft-ssh-password;
+                        draft-remember <=> root.draft-remember;
+                        edit(id) => {
+                            root.edit-server(id);
+                        }
+                        remove(id) => {
+                            root.remove-server(id);
+                        }
+                        duplicate(id) => {
+                            root.duplicate-server(id);
+                        }
+                        import-servers => {
+                            root.import-servers();
+                        }
+                        export-servers => {
+                            root.export-servers();
+                        }
+                        connect(id) => {
+                            root.connect-server(id);
+                        }
+                        disconnect(id) => {
+                            root.disconnect-server(id);
+                        }
+                        save => {
+                            root.save-server();
+                        }
+                        test => {
+                            root.test-connection();
+                        }
+                        reset => {
+                            root.reset-form();
+                        }
+                        draft-changed => {
+                            root.draft-changed();
+                        }
+                    }
+                }
+
+                if root.show-inspector: Inspector {
+                    title: root.inspector-title;
+                    kind: root.inspector-kind;
+                    subtitle: root.inspector-subtitle;
+                    properties: root.inspector-properties;
+                    sections: root.inspector-sections;
+                    definition: root.inspector-definition;
+                    comment: root.inspector-comment;
+                    notes: root.inspector-notes;
+                    actions: root.inspector-actions;
+                    maintenance: root.inspector-maintenance;
+                    horizontal-stretch: 0;
+                    action(label) => {
+                        root.inspector-action(label);
                     }
                 }
             }
 
-            if root.show-inspector: Inspector {
-                title: root.inspector-title;
-                kind: root.inspector-kind;
-                subtitle: root.inspector-subtitle;
-                properties: root.inspector-properties;
-                sections: root.inspector-sections;
-                definition: root.inspector-definition;
-                comment: root.inspector-comment;
-                notes: root.inspector-notes;
-                actions: root.inspector-actions;
-                maintenance: root.inspector-maintenance;
-                horizontal-stretch: 0;
-                action(label) => {
-                    root.inspector-action(label);
-                }
+            StatusBar {
+                status: root.connection-status;
+                server: root.status-server;
+                database: root.status-database;
+                // Row count and timing describe the Query result; other screens show their own.
+                rows: root.screen == "workspace" ? root.status-rows : "";
+                timing: root.screen == "workspace" || root.screen == "datagrid" ? root.status-timing : "";
+                txn: root.txn-state;
+                version: "v" + root.version;
+                vertical-stretch: 0;
             }
-        }
-
-        StatusBar {
-            status: root.connection-status;
-            server: root.status-server;
-            database: root.status-database;
-            // Row count and timing describe the Query result; other screens show their own.
-            rows: root.screen == "workspace" ? root.status-rows : "";
-            timing: root.screen == "workspace" || root.screen == "datagrid" ? root.status-timing : "";
-            txn: root.txn-state;
-            version: "v" + root.version;
-            vertical-stretch: 0;
         }
     }
 
@@ -1207,8 +1393,7 @@ export component AppWindow inherits Window {
     }
 
     if root.menu-open: menu := Rectangle {
-        property <length> item-h: 26px;
-        property <length> rows-h: menu-items.preferred-height;
+        property <length> item-h: 28px;
         // The item under the keyboard (↑ ↓, Enter), or under the pointer.
         property <int> hot: -1;
 
@@ -1224,35 +1409,85 @@ export component AppWindow inherits Window {
             self.hot = root.context-actions[i] == "-" ? Math.mod(i + d + n, n) : i;
         }
 
+        function open-sub(i: int) {
+            if (root.context-subs[i]) {
+                if (root.menu-sub != root.context-actions[i]) {
+                    root.menu-open-sub(root.context-actions[i]);
+                    root.menu-sub = root.context-actions[i];
+                    root.menu-sub-hot = -1;
+                }
+                root.menu-sub-row = i;
+            } else {
+                root.menu-sub = "";
+                root.menu-sub-row = -1;
+            }
+        }
+
+        function pick(label: string) {
+            root.menu-open = false;
+            root.inspector-action(label);
+        }
+
         menu-keys := FocusScope {
             init => {
                 self.focus();
             }
             key-pressed(event) => {
                 if (event.text == Key.Escape) {
+                    if (root.menu-sub != "" && root.menu-sub-hot >= 0) {
+                        root.menu-sub-hot = -1;
+                        return accept;
+                    }
                     root.menu-open = false;
                     return accept;
                 }
+                // Inside an open submenu.
+                if (root.menu-sub != "" && root.menu-sub-hot >= 0) {
+                    let n = root.context-sub-items.length;
+                    if (event.text == Key.DownArrow) {
+                        root.menu-sub-hot = Math.mod(root.menu-sub-hot + 1, n);
+                        return accept;
+                    }
+                    if (event.text == Key.UpArrow) {
+                        root.menu-sub-hot = Math.mod(root.menu-sub-hot - 1 + n, n);
+                        return accept;
+                    }
+                    if (event.text == Key.LeftArrow) {
+                        root.menu-sub-hot = -1;
+                        return accept;
+                    }
+                    if (event.text == Key.Return) {
+                        menu.pick(root.context-sub-items[root.menu-sub-hot]);
+                        return accept;
+                    }
+                    return reject;
+                }
                 if (event.text == Key.DownArrow) {
                     menu.step(1);
+                    menu.open-sub(menu.hot);
                     return accept;
                 }
                 if (event.text == Key.UpArrow) {
                     menu.step(-1);
+                    menu.open-sub(menu.hot);
+                    return accept;
+                }
+                if ((event.text == Key.RightArrow || event.text == Key.Return) && menu.hot >= 0 && root.context-subs[menu.hot]) {
+                    menu.open-sub(menu.hot);
+                    root.menu-sub-hot = 0;
                     return accept;
                 }
                 if (event.text == Key.Return && menu.hot >= 0) {
-                    root.menu-open = false;
-                    root.inspector-action(root.context-actions[menu.hot]);
+                    menu.pick(root.context-actions[menu.hot]);
                     return accept;
                 }
                 return reject;
             }
         }
-        x: min(root.menu-x, root.width - self.width - 4px);
-        y: min(root.menu-y, root.height - self.height - 4px);
-        width: 210px;
-        height: self.rows-h + 8px;
+        x: root.menu-left;
+        y: root.menu-top;
+        width: 250px;
+        height: menu-items.preferred-height + 8px;
         border-radius: Metrics.radius;
         border-width: 1px;
         border-color: Theme.border;
@@ -1280,17 +1515,47 @@ export component AppWindow inherits Window {
                     width: parent.width - 8px;
                     border-radius: Metrics.radius-sm;
                     // Destructive entries say so in red, the rest in the normal colour.
-                    property <bool> danger: label == "Truncate…" || label == "Drop…";
-                    background: menu.hot == i
+                    property <bool> danger: label == "Truncate…" || label == "Drop…" || label == "Remove server…";
+                    property <bool> is-sub: root.context-subs[i];
+                    background: menu.hot == i || root.menu-sub-row == i
                         ? (self.danger ? Theme.destructive.with-alpha(0.16) : Theme.primary.with-alpha(0.18))
                         : Colors.transparent;
 
-                    Text {
+                    Icon {
                         x: 10px;
+                        y: (parent.height - self.height) / 2;
+                        name: MenuGlyph.icon(label);
+                        tint: parent.danger ? Theme.destructive : Theme.muted-fg;
+                        size: 14px;
+                    }
+
+                    Text {
+                        x: 34px;
+                        width: parent.width - 34px - 80px;
                         text: label;
                         color: parent.danger ? Theme.destructive : Theme.foreground;
                         font-size: Metrics.text-sm;
+                        font-weight: label == "Browse data" || label == "Edit server…" ? 600 : 400;
                         vertical-alignment: center;
+                        overflow: elide;
+                    }
+
+                    if !root.context-subs[i]: Text {
+                        x: parent.width - self.width - 10px;
+                        width: 72px;
+                        text: MenuGlyph.key(label);
+                        color: Theme.muted-fg;
+                        font-size: Metrics.text-xs;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                    }
+
+                    if root.context-subs[i]: Icon {
+                        x: parent.width - self.width - 8px;
+                        y: (parent.height - self.height) / 2;
+                        name: "chevron-right";
+                        tint: Theme.muted-fg;
+                        size: 10px;
                     }
 
                     item-touch := TouchArea {
@@ -1298,11 +1563,407 @@ export component AppWindow inherits Window {
                         changed has-hover => {
                             if (self.has-hover) {
                                 menu.hot = i;
+                                menu.open-sub(i);
                             }
                         }
                         clicked => {
+                            if (parent.is-sub) {
+                                menu.open-sub(i);
+                                root.menu-sub-hot = 0;
+                            } else {
+                                menu.pick(label);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // The submenu beside its parent entry, on the left when there is no room on the right.
+    if root.menu-open && root.menu-sub-row >= 0: Rectangle {
+        x: root.menu-left + 246px + 200px > root.width ? root.menu-left - 196px : root.menu-left + 246px;
+        y: min(root.menu-top + root.context-row-y[root.menu-sub-row] * 1px - 4px, root.height - self.height - 4px);
+        width: 200px;
+        height: sub-items.preferred-height + 8px;
+        border-radius: Metrics.radius;
+        border-width: 1px;
+        border-color: Theme.border;
+        background: Theme.popover;
+        drop-shadow-blur: 12px;
+        drop-shadow-color: #00000055;
+        drop-shadow-offset-y: 3px;
+
+        sub-items := VerticalLayout {
+            y: 4px;
+            height: self.preferred-height;
+
+            for label[i] in root.context-sub-items: Rectangle {
+                height: 28px;
+
+                Rectangle {
+                    x: 4px;
+                    width: parent.width - 8px;
+                    border-radius: Metrics.radius-sm;
+                    background: root.menu-sub-hot == i || sub-touch.has-hover ? Theme.primary.with-alpha(0.18) : Colors.transparent;
+
+                    Icon {
+                        x: 10px;
+                        y: (parent.height - self.height) / 2;
+                        name: MenuGlyph.icon(label);
+                        tint: Theme.muted-fg;
+                        size: 14px;
+                    }
+
+                    Text {
+                        x: 34px;
+                        width: parent.width - 40px;
+                        text: label;
+                        color: Theme.foreground;
+                        font-size: Metrics.text-sm;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+
+                    sub-touch := TouchArea {
+                        mouse-cursor: MouseCursor.pointer;
+                        clicked => {
                             root.menu-open = false;
                             root.inspector-action(label);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ── Record view: one row as a form ──────────────────────────────────────
+    if RecordStore.open: TouchArea {
+        clicked => {
+            RecordStore.open = false;
+        }
+
+        Rectangle {
+            background: #00000033;
+        }
+    }
+
+    if RecordStore.open: Rectangle {
+        x: (root.width - self.width) / 2;
+        y: 60px;
+        width: min(640px, root.width - 40px);
+        height: min(root.height - 100px, record-col.preferred-height);
+        border-radius: Metrics.radius;
+        border-width: 1px;
+        border-color: Theme.border;
+        background: Theme.popover;
+        drop-shadow-blur: 18px;
+        drop-shadow-color: #00000066;
+        drop-shadow-offset-y: 4px;
+
+        TouchArea { }
+
+        record-keys := FocusScope {
+            init => {
+                self.focus();
+            }
+            key-pressed(event) => {
+                if (event.text == Key.Escape) {
+                    RecordStore.open = false;
+                    return accept;
+                }
+                if (event.text == Key.DownArrow || event.text == Key.PageDown) {
+                    RecordStore.step(1);
+                    return accept;
+                }
+                if (event.text == Key.UpArrow || event.text == Key.PageUp) {
+                    RecordStore.step(-1);
+                    return accept;
+                }
+                return reject;
+            }
+        }
+
+        record-col := VerticalLayout {
+            padding: Metrics.s3;
+            spacing: Metrics.s2;
+
+            HorizontalLayout {
+                spacing: Metrics.s1;
+
+                Text {
+                    text: RecordStore.title;
+                    color: Theme.foreground;
+                    font-size: Metrics.text-md;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                }
+
+                AppButton {
+                    horizontal-stretch: 0;
+                    icon: "prev";
+                    tooltip: "Previous row (↑)";
+                    variant: "ghost";
+                    size: "sm";
+                    enabled: RecordStore.has-prev;
+                    clicked => { RecordStore.step(-1); }
+                }
+
+                AppButton {
+                    horizontal-stretch: 0;
+                    icon: "next";
+                    tooltip: "Next row (↓)";
+                    variant: "ghost";
+                    size: "sm";
+                    enabled: RecordStore.has-next;
+                    clicked => { RecordStore.step(1); }
+                }
+
+                AppButton {
+                    horizontal-stretch: 0;
+                    label: "Copy as JSON";
+                    icon: "copy";
+                    variant: "outline";
+                    size: "sm";
+                    clicked => { RecordStore.copy-json(); }
+                }
+
+                AppButton {
+                    horizontal-stretch: 0;
+                    icon: "close";
+                    tooltip: "Close (Esc)";
+                    variant: "ghost";
+                    size: "sm";
+                    clicked => { RecordStore.open = false; }
+                }
+            }
+
+            Flickable {
+                height: min(root.height - 180px, RecordStore.fields.length * 30px);
+                viewport-height: RecordStore.fields.length * 30px;
+
+                VerticalLayout {
+                    for f[i] in RecordStore.fields: Rectangle {
+                        height: 30px;
+                        background: Math.mod(i, 2) == 1 ? Theme.zebra : Colors.transparent;
+
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            spacing: Metrics.s3;
+
+                            Text {
+                                width: 170px;
+                                text: f.name;
+                                color: Theme.foreground;
+                                font-size: Metrics.text-sm;
+                                font-weight: 600;
+                                font-family: Metrics.font-mono;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+
+                            Text {
+                                width: 90px;
+                                text: f.kind;
+                                color: Theme.muted-fg;
+                                font-size: Metrics.text-xs;
+                                font-family: Metrics.font-mono;
+                                vertical-alignment: center;
+                            }
+
+                            TextInput {
+                                text: f.null ? (Prefs.null-text == "empty" ? "" : Prefs.null-text) : f.value;
+                                read-only: true;
+                                single-line: true;
+                                color: f.null ? Theme.gutter-fg : Theme.foreground;
+                                font-italic: f.null;
+                                font-size: Metrics.text-sm;
+                                font-family: Metrics.font-mono;
+                                vertical-alignment: center;
+                                selection-background-color: Theme.primary.with-alpha(0.35);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ── Command palette ─────────────────────────────────────────────────────
+    if PaletteStore.open: TouchArea {
+        clicked => {
+            PaletteStore.open = false;
+        }
+
+        Rectangle {
+            background: #00000033;
+        }
+    }
+
+    if PaletteStore.open: Rectangle {
+        x: (root.width - self.width) / 2;
+        y: 70px;
+        width: min(620px, root.width - 40px);
+        height: palette-col.preferred-height;
+        border-radius: Metrics.radius;
+        border-width: 1px;
+        border-color: Theme.border;
+        background: Theme.popover;
+        drop-shadow-blur: 18px;
+        drop-shadow-color: #00000066;
+        drop-shadow-offset-y: 4px;
+
+        // Clicks inside stay inside.
+        TouchArea { }
+
+        palette-col := VerticalLayout {
+            padding: 6px;
+            spacing: 4px;
+
+            Rectangle {
+                height: 38px;
+
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    spacing: 8px;
+
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+
+                        Icon {
+                            name: "search";
+                            tint: Theme.muted-fg;
+                            size: 14px;
+                        }
+                    }
+
+                    palette-input := TextInput {
+                        text <=> PaletteStore.query;
+                        single-line: true;
+                        vertical-alignment: center;
+                        font-size: Metrics.text-md;
+                        color: Theme.foreground;
+                        selection-background-color: Theme.primary.with-alpha(0.35);
+                        init => {
+                            self.focus();
+                            self.select-all();
+                            PaletteStore.search(self.text);
+                            root.palette-hot = 0;
+                        }
+                        edited => {
+                            PaletteStore.search(self.text);
+                            root.palette-hot = 0;
+                        }
+                        key-pressed(event) => {
+                            if (event.text == Key.Escape) {
+                                PaletteStore.open = false;
+                                return accept;
+                            }
+                            if (event.text == Key.DownArrow) {
+                                root.palette-hot = Math.min(root.palette-hot + 1, root.palette-items.length - 1);
+                                return accept;
+                            }
+                            if (event.text == Key.UpArrow) {
+                                root.palette-hot = Math.max(root.palette-hot - 1, 0);
+                                return accept;
+                            }
+                            if (event.text == Key.Return && root.palette-items.length > 0) {
+                                PaletteStore.open = false;
+                                PaletteStore.run(root.palette-hot);
+                                return accept;
+                            }
+                            return reject;
+                        }
+
+                        if self.text == "": Text {
+                            x: 0;
+                            width: parent.width;
+                            horizontal-alignment: left;
+                            text: "Type an action, a table, a server or a setting";
+                            color: Theme.muted-fg;
+                            font-size: Metrics.text-md;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
+                height: 1px;
+                background: Theme.border;
+            }
+
+            if root.palette-items.length == 0: Text {
+                height: 36px;
+                text: "Nothing matches.";
+                color: Theme.muted-fg;
+                font-size: Metrics.text-sm;
+                vertical-alignment: center;
+                horizontal-alignment: center;
+            }
+
+            palette-list := Flickable {
+                height: min(root.palette-items.length, 12) * 30px;
+                viewport-height: root.palette-items.length * 30px;
+                viewport-y: root.palette-hot >= 12 ? -(root.palette-hot - 11) * 30px : 0px;
+
+                VerticalLayout {
+                    for item[i] in root.palette-items: Rectangle {
+                        height: 30px;
+                        border-radius: Metrics.radius-sm;
+                        background: i == root.palette-hot ? Theme.primary.with-alpha(0.16) : Colors.transparent;
+
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            spacing: 10px;
+
+                            VerticalLayout {
+                                alignment: center;
+                                horizontal-stretch: 0;
+
+                                Icon {
+                                    name: item.icon;
+                                    tint: Theme.muted-fg;
+                                    size: 14px;
+                                }
+                            }
+
+                            Text {
+                                text: item.label;
+                                color: Theme.foreground;
+                                font-size: Metrics.text-sm;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+
+                            Text {
+                                text: item.hint;
+                                color: Theme.muted-fg;
+                                font-size: Metrics.text-xs;
+                                vertical-alignment: center;
+                                horizontal-alignment: right;
+                                horizontal-stretch: 0;
+                            }
+                        }
+
+                        TouchArea {
+                            mouse-cursor: MouseCursor.pointer;
+                            moved => { root.palette-hot = i; }
+                            changed has-hover => {
+                                if (self.has-hover) {
+                                    root.palette-hot = i;
+                                }
+                            }
+                            clicked => {
+                                PaletteStore.open = false;
+                                PaletteStore.run(i);
+                            }
                         }
                     }
                 }
@@ -1316,6 +1977,9 @@ export component AppWindow inherits Window {
         summary: root.imp-summary;
         json: root.imp-json;
         delimiter: root.imp-delimiter;
+        sheets: root.imp-sheets;
+        sheet: root.imp-sheet;
+        set-sheet(name) => { root.imp-set-sheet(name); }
         header: root.imp-header;
         empty-null: root.imp-empty-null;
         columns: root.imp-columns;
@@ -1342,6 +2006,7 @@ export component AppWindow inherits Window {
         subtitle: root.prompt-subtitle;
         value <=> root.prompt-value;
         check-label: root.prompt-check-label;
+        label: root.prompt-label;
         checked <=> root.prompt-checked;
         accept-label: root.prompt-accept-label;
         error: root.prompt-error;
@@ -1397,8 +2062,11 @@ export component AppWindow inherits Window {
 
     if root.toast-shown: Rectangle {
         x: root.width - self.width - Metrics.s4;
-        // Above the "not saved yet" bar of the grids, so it never covers Discard / Save.
-        y: root.height - self.height - Metrics.statusbar-h - 56px;
+        // Just above the status bar; lifted over the "not saved yet" bar of a grid while it
+        // shows, so it never covers Discard / Save.
+        property <bool> lifted: (root.screen == "workspace" && root.results-pending > 0)
+            || (root.screen == "datagrid" && root.data-pending > 0);
+        y: root.height - self.height - Metrics.statusbar-h - (self.lifted ? 56px : 12px);
         width: min(toast-row.preferred-width, 520px);
         height: 36px;
         border-radius: Metrics.radius;
@@ -1448,7 +2116,8 @@ export component AppWindow inherits Window {
 
     if Tip.shown: tip := Rectangle {
         width: tip-text.preferred-width + 16px;
-        height: 24px;
+        // One line, or several (a chart's crosshair lists every series).
+        height: max(24px, tip-text.preferred-height + 10px);
         x: Tip.beside ? Tip.x + 6px : max(4px, min(Tip.x - self.width / 2, root.width - self.width - 4px));
         // Flip above the anchor when there is no room below (status bar buttons).
         y: Tip.beside ? Tip.y - self.height / 2
@@ -1457,9 +2126,12 @@ export component AppWindow inherits Window {
         background: Theme.dark ? #3A3D44 : #1E2125;
 
         tip-text := Text {
+            x: 8px;
+            y: (parent.height - self.preferred-height) / 2;
             text: Tip.text;
             color: #FFFFFF;
             font-size: Metrics.text-xs;
+            vertical-alignment: top;
         }
     }
 }

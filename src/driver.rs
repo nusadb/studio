@@ -19,31 +19,35 @@ use nusadb::{
 use tokio::runtime::Runtime;
 
 use crate::backend::{
-    Backend, Catalog, ColumnDef, Constraint, DbObject, IndexDef, ObjectInfo, ObjectKind, PolicyDef,
-    Reply, ResultSet, RunReport, ServerInfo, StatementOutcome, StatementReport, Target, TriggerDef,
-    TxnState, quote_ident,
+    Backend, Catalog, ColumnDef, Constraint, DbObject, Dependency, IndexDef, ObjectInfo,
+    ObjectKind, PolicyDef, Reference, Reply, ResultSet, RunReport, ServerInfo, StatementOutcome,
+    StatementReport, Target, TriggerDef, TxnState, quote_ident,
 };
 use crate::model::ConnectionParams;
 use crate::probe::{ConnectionProbe, ProbeOutcome, ProbeReport};
 use crate::security::{Grant, Membership, Policy, Relation, Role, Security};
 
-/// Rows the grid is handed at most. A result larger than this is cut, and the UI says so —
-/// rendering a million rows into a desktop list would freeze the window long before the user
-/// could read any of them.
-pub const MAX_GRID_ROWS: usize = 1_000;
+/// Rows a result keeps; 0 keeps every row, so only a LIMIT in the SQL cuts a result. The grid
+/// draws only the rows in view, so a large result stays quick to show.
+static ROW_CAP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// The cap in force (Settings → Rows kept in the results); `MAX_GRID_ROWS` until changed.
-static ROW_CAP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(MAX_GRID_ROWS);
-
-/// Set how many rows a result keeps.
+/// Set how many rows a result keeps (0: all of them).
 pub fn set_row_cap(rows: usize) {
-    ROW_CAP.store(rows.max(1), std::sync::atomic::Ordering::Relaxed);
+    ROW_CAP.store(rows, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// How many rows a result keeps now.
+/// How many rows a result keeps now (0: all of them).
 #[must_use]
 pub fn row_cap() -> usize {
     ROW_CAP.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The cap as a `take` count.
+fn row_take() -> usize {
+    match row_cap() {
+        0 => usize::MAX,
+        n => n,
+    }
 }
 
 /// The session held for one `(server, database)` pair.
@@ -290,6 +294,9 @@ impl Backend for DriverProbe {
                         describe_indexes(conn, &key, &mut info).await;
                         describe_triggers(conn, &key, &mut info).await;
                         describe_policies(conn, &key, &mut info).await;
+                        info.referenced_by = referenced_by(conn, &key).await;
+                        describe_partitions(conn, &key[1], &mut info).await;
+                        info.used_by = used_by(conn, &object).await;
                         info.row_count = count_rows(conn, &object).await;
                     },
                     ObjectKind::View => {
@@ -304,6 +311,8 @@ impl Backend for DriverProbe {
                         .ok()
                         .and_then(|found| found.first().map(|r| cell(Some(r), 0)))
                         .filter(|d| !d.is_empty());
+                        info.uses = uses(conn, &object, info.definition.as_deref()).await;
+                        info.used_by = used_by(conn, &object).await;
                     },
                     ObjectKind::MaterializedView => {
                         info.row_count = count_rows(conn, &object).await;
@@ -319,6 +328,9 @@ impl Backend for DriverProbe {
                                 "The query behind it is visible to a superuser only.".to_owned(),
                             ),
                         }
+                        info.uses = uses(conn, &object, info.definition.as_deref()).await;
+                        info.used_by = used_by(conn, &object).await;
+                        describe_indexes(conn, &key, &mut info).await;
                     },
                     ObjectKind::Sequence => {
                         let found = rows(
@@ -443,6 +455,18 @@ impl Backend for DriverProbe {
         });
     }
 
+    fn snapshot(&self, target: Target, reply: Reply<crate::compare::Snapshot>) {
+        self.with_connection(target, reply, move |conn| {
+            Box::pin(async move { load_snapshot(conn).await })
+        });
+    }
+
+    fn fetch_rows(&self, target: Target, sql: String, limit: usize, reply: Reply<ResultSet>) {
+        self.with_connection(target, reply, move |conn| {
+            Box::pin(async move { load_rows(conn, &sql, limit).await })
+        });
+    }
+
     fn scrape(&self, url: String, reply: Reply<String>) {
         self.runtime.spawn(async move {
             reply(scrape(&url).await);
@@ -452,6 +476,12 @@ impl Backend for DriverProbe {
     fn run(&self, target: Target, statements: Vec<String>, reply: Reply<RunReport>) {
         self.with_connection(target, reply, move |conn| {
             Box::pin(async move {
+                // Settings › Statement timeout, applied to the session before every script. A
+                // session inside a failed transaction refuses it; the old value holds then.
+                let timeout = crate::prefs::statement_timeout_ms();
+                let _ = conn
+                    .query(&format!("SET statement_timeout = {timeout}"))
+                    .await;
                 let mut reports = Vec::with_capacity(statements.len());
                 for sql in statements {
                     let started = Instant::now();
@@ -464,7 +494,7 @@ impl Backend for DriverProbe {
                                 rows: result
                                     .rows
                                     .iter()
-                                    .take(row_cap())
+                                    .take(row_take())
                                     .map(|row| row.values().iter().map(render).collect())
                                     .collect(),
                             },
@@ -480,7 +510,8 @@ impl Backend for DriverProbe {
                         elapsed: started.elapsed(),
                         outcome,
                     });
-                    if failed {
+                    // Settings decide whether the rest of the script still runs.
+                    if failed && crate::prefs::stop_on_error() {
                         break;
                     }
                 }
@@ -874,6 +905,259 @@ async fn load_model(conn: &mut AsyncConnection) -> Result<crate::erd::Model, Str
     Ok(model)
 }
 
+/// Tables, columns, keys, indexes and views of the database, for schema compare.
+async fn load_snapshot(conn: &mut AsyncConnection) -> Result<crate::compare::Snapshot, String> {
+    use crate::compare::{
+        SnapCheck, SnapColumn, SnapFk, SnapIndex, SnapKey, SnapSequence, SnapTable, SnapView,
+        Snapshot,
+    };
+    let tables = rows(
+        conn,
+        "SELECT table_schema, table_name FROM information_schema.tables \
+         WHERE table_type = 'BASE TABLE' AND table_schema <> 'information_schema' \
+         ORDER BY table_schema, table_name",
+        &[],
+    )
+    .await?;
+    let matviews: Vec<String> = rows(conn, "SELECT name FROM nusadb_matviews", &[])
+        .await
+        .unwrap_or_default()
+        .iter()
+        .map(|r| cell(Some(r), 0))
+        .collect();
+    let columns = rows(
+        conn,
+        "SELECT table_schema, table_name, column_name, data_type, is_nullable, \
+         character_maximum_length, numeric_precision, numeric_scale, column_default \
+         FROM information_schema.columns WHERE table_schema <> 'information_schema' \
+         ORDER BY table_schema, table_name, ordinal_position",
+        &[],
+    )
+    .await?;
+    let declared = rows(
+        conn,
+        "SELECT table_schema, table_name, constraint_name, constraint_type \
+         FROM information_schema.table_constraints",
+        &[],
+    )
+    .await?;
+    let usage = rows(
+        conn,
+        "SELECT table_schema, constraint_name, column_name, ordinal_position \
+         FROM information_schema.key_column_usage",
+        &[],
+    )
+    .await?;
+    let referential = rows(
+        conn,
+        "SELECT constraint_schema, constraint_name, unique_constraint_schema, \
+         unique_constraint_name, update_rule, delete_rule \
+         FROM information_schema.referential_constraints",
+        &[],
+    )
+    .await
+    .unwrap_or_default();
+    let stats = rows(
+        conn,
+        "SELECT table_schema, table_name, index_name, non_unique, seq_in_index, column_name \
+         FROM information_schema.statistics WHERE table_schema <> 'information_schema'",
+        &[],
+    )
+    .await
+    .unwrap_or_default();
+    let views = rows(
+        conn,
+        "SELECT table_schema, table_name, view_definition FROM information_schema.views \
+         WHERE table_schema <> 'information_schema'",
+        &[],
+    )
+    .await
+    .unwrap_or_default();
+    let checks = rows(
+        conn,
+        "SELECT constraint_schema, constraint_name, check_clause \
+         FROM information_schema.check_constraints",
+        &[],
+    )
+    .await
+    .unwrap_or_default();
+    let sequences = rows(
+        conn,
+        "SELECT sequence_schema, sequence_name, start_value, increment, minimum_value, \
+         maximum_value, cycle_option FROM information_schema.sequences",
+        &[],
+    )
+    .await
+    .unwrap_or_default();
+
+    let columns_of = |schema: &str, name: &str| -> Vec<String> {
+        let mut cols: Vec<(i64, String)> = usage
+            .iter()
+            .filter(|r| cell(Some(r), 0) == schema && cell(Some(r), 1) == name)
+            .map(|r| (cell(Some(r), 3).parse().unwrap_or(0), cell(Some(r), 2)))
+            .collect();
+        cols.sort();
+        cols.into_iter().map(|(_, c)| c).collect()
+    };
+    let table_of = |schema: &str, constraint: &str| {
+        declared
+            .iter()
+            .find(|d| cell(Some(d), 0) == schema && cell(Some(d), 2) == constraint)
+            .map(|d| cell(Some(d), 1))
+    };
+    let constraint_names: Vec<String> = declared.iter().map(|d| cell(Some(d), 2)).collect();
+
+    let mut snap = Snapshot::default();
+    for t in &tables {
+        let (schema, name) = (cell(Some(t), 0), cell(Some(t), 1));
+        if schema == "public" && matviews.contains(&name) {
+            continue;
+        }
+        let mut table = SnapTable {
+            schema: schema.clone(),
+            name: name.clone(),
+            ..SnapTable::default()
+        };
+        table.columns = columns
+            .iter()
+            .filter(|c| cell(Some(c), 0) == schema && cell(Some(c), 1) == name)
+            .map(|c| SnapColumn {
+                name: cell(Some(c), 2),
+                data_type: type_spec(
+                    &cell(Some(c), 3),
+                    &cell(Some(c), 5),
+                    &cell(Some(c), 6),
+                    &cell(Some(c), 7),
+                ),
+                nullable: cell(Some(c), 4) != "NO",
+                default: c.get(8).cloned().flatten().filter(|d| !d.trim().is_empty()),
+            })
+            .collect();
+        for d in declared
+            .iter()
+            .filter(|d| cell(Some(d), 0) == schema && cell(Some(d), 1) == name)
+        {
+            let key = SnapKey {
+                name: cell(Some(d), 2),
+                columns: columns_of(&schema, &cell(Some(d), 2)),
+            };
+            match cell(Some(d), 3).as_str() {
+                "PRIMARY KEY" => table.primary_key = Some(key),
+                "UNIQUE" => table.uniques.push(key),
+                "CHECK" => {
+                    if let Some(c) = checks
+                        .iter()
+                        .find(|c| cell(Some(c), 0) == schema && cell(Some(c), 1) == key.name)
+                    {
+                        table.checks.push(SnapCheck {
+                            clause: cell(Some(c), 2),
+                            name: key.name,
+                        });
+                    }
+                },
+                _ => {},
+            }
+        }
+        for r in referential.iter().filter(|r| cell(Some(r), 0) == schema) {
+            let fk_name = cell(Some(r), 1);
+            if table_of(&schema, &fk_name).as_deref() != Some(name.as_str()) {
+                continue;
+            }
+            let ref_schema = Some(cell(Some(r), 2))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| schema.clone());
+            let target = cell(Some(r), 3);
+            let Some(ref_table) = table_of(&ref_schema, &target) else {
+                continue;
+            };
+            table.foreign_keys.push(SnapFk {
+                columns: columns_of(&schema, &fk_name),
+                ref_table: format!("{ref_schema}.{ref_table}"),
+                ref_columns: columns_of(&ref_schema, &target),
+                on_update: cell(Some(r), 4),
+                on_delete: cell(Some(r), 5),
+                name: fk_name,
+            });
+        }
+        let mut parts: Vec<(String, bool, i64, String)> = stats
+            .iter()
+            .filter(|r| cell(Some(r), 0) == schema && cell(Some(r), 1) == name)
+            .filter(|r| !constraint_names.contains(&cell(Some(r), 2)))
+            .map(|r| {
+                (
+                    cell(Some(r), 2),
+                    cell(Some(r), 3) == "0",
+                    cell(Some(r), 4).parse().unwrap_or(0),
+                    cell(Some(r), 5),
+                )
+            })
+            .collect();
+        parts.sort_by(|a, b| a.0.cmp(&b.0).then(a.2.cmp(&b.2)));
+        for (ix, unique, _, column) in parts {
+            match table.indexes.iter_mut().find(|i| i.name == ix) {
+                Some(index) => index.columns.push(column),
+                None => table.indexes.push(SnapIndex {
+                    name: ix,
+                    unique,
+                    columns: vec![column],
+                }),
+            }
+        }
+        snap.tables.push(table);
+    }
+    // The default maximum is left out, so a sequence made without one compares equal.
+    snap.sequences = sequences
+        .iter()
+        .map(|q| SnapSequence {
+            schema: cell(Some(q), 0),
+            name: cell(Some(q), 1),
+            start: cell(Some(q), 2),
+            increment: cell(Some(q), 3),
+            min: cell(Some(q), 4),
+            max: Some(cell(Some(q), 5))
+                .filter(|m| m != "9223372036854775807")
+                .unwrap_or_default(),
+            cycle: cell(Some(q), 6) == "YES",
+        })
+        .collect();
+    snap.views = views
+        .iter()
+        .map(|v| SnapView {
+            schema: cell(Some(v), 0),
+            name: cell(Some(v), 1),
+            definition: cell(Some(v), 2),
+        })
+        .collect();
+    Ok(snap)
+}
+
+/// Every row of `sql` (up to `limit`), with its column names, for data compare.
+async fn load_rows(
+    conn: &mut AsyncConnection,
+    sql: &str,
+    limit: usize,
+) -> Result<ResultSet, String> {
+    let result = conn
+        .query(sql)
+        .await
+        .map_err(|e| describe_statement_error(&e))?;
+    if result.rows.len() > limit {
+        return Err(format!(
+            "The table holds more than {} rows; compare a filtered part of it.",
+            crate::backend::group_thousands(limit)
+        ));
+    }
+    Ok(ResultSet {
+        types: result.column_types.iter().map(|t| type_name(*t)).collect(),
+        columns: result.columns,
+        rows: result
+            .rows
+            .iter()
+            .map(|row| row.values().iter().map(render).collect())
+            .collect(),
+    })
+}
+
 /// A compact type name for a diagram box: `int`, `timestamptz`, `varchar(80)`.
 fn short_type_name(spec: &str) -> String {
     match spec {
@@ -903,10 +1187,13 @@ async fn listener(
     let mut params = target.params.clone();
     params.database.clone_from(&target.database);
     let config = build_config(&params)?;
-    let mut conn = tokio::time::timeout(CONNECT_TIMEOUT, AsyncConnection::connect_config(&config))
-        .await
-        .map_err(|_| "The listener could not connect in time".to_owned())?
-        .map_err(|e| describe(&e))?;
+    let mut conn = tokio::time::timeout(
+        crate::prefs::connect_timeout(),
+        AsyncConnection::connect_config(&config),
+    )
+    .await
+    .map_err(|_| "The listener could not connect in time".to_owned())?
+    .map_err(|e| describe(&e))?;
     let mut held: Vec<String> = Vec::new();
     loop {
         let want = wanted.borrow_and_update().clone();
@@ -1241,6 +1528,188 @@ fn cell(row: Option<&Vec<Option<String>>>, i: usize) -> String {
         .unwrap_or_default()
 }
 
+/// Whether `sql` names `name` as a whole word (any case, optionally quoted).
+fn mentions(sql: &str, name: &str) -> bool {
+    let hay = sql.to_lowercase();
+    let needle = name.to_lowercase();
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    hay.match_indices(&needle).any(|(at, _)| {
+        let before = hay[..at].chars().next_back();
+        let after = hay[at + needle.len()..].chars().next();
+        !before.is_some_and(word) && !after.is_some_and(word)
+    })
+}
+
+/// Foreign keys of other tables (in the same schema) that point at this one.
+async fn referenced_by(conn: &mut AsyncConnection, key: &[String; 2]) -> Vec<Reference> {
+    let Ok(declared) = rows(
+        conn,
+        "SELECT constraint_name, table_name FROM information_schema.table_constraints \
+         WHERE table_schema = $1",
+        &key[..1],
+    )
+    .await
+    else {
+        return Vec::new();
+    };
+    let referential = rows(
+        conn,
+        "SELECT constraint_name, unique_constraint_name \
+         FROM information_schema.referential_constraints WHERE constraint_schema = $1",
+        &key[..1],
+    )
+    .await
+    .unwrap_or_default();
+    let usage = rows(
+        conn,
+        "SELECT constraint_name, column_name, ordinal_position \
+         FROM information_schema.key_column_usage WHERE table_schema = $1",
+        &key[..1],
+    )
+    .await
+    .unwrap_or_default();
+    let table_of = |constraint: &str| {
+        declared
+            .iter()
+            .find(|d| cell(Some(d), 0) == constraint)
+            .map(|d| cell(Some(d), 1))
+    };
+    let mut out: Vec<Reference> = referential
+        .iter()
+        .filter(|r| table_of(&cell(Some(r), 1)).as_deref() == Some(key[1].as_str()))
+        .filter_map(|r| {
+            let constraint = cell(Some(r), 0);
+            let table = table_of(&constraint)?;
+            let mut cols: Vec<(i64, String)> = usage
+                .iter()
+                .filter(|u| cell(Some(u), 0) == constraint)
+                .map(|u| (cell(Some(u), 2).parse().unwrap_or(0), cell(Some(u), 1)))
+                .collect();
+            cols.sort();
+            Some(Reference {
+                table,
+                constraint,
+                columns: cols.into_iter().map(|(_, c)| c).collect(),
+            })
+        })
+        .collect();
+    out.sort_by(|a, b| a.table.cmp(&b.table).then(a.constraint.cmp(&b.constraint)));
+    out
+}
+
+/// A partitioned table's key and partitions, from `nusadb_partitions`.
+async fn describe_partitions(conn: &mut AsyncConnection, name: &str, info: &mut ObjectInfo) {
+    let Ok(found) = rows(
+        conn,
+        "SELECT role, \"table\", aux, kind FROM nusadb_partitions",
+        &[],
+    )
+    .await
+    else {
+        return;
+    };
+    for row in &found {
+        let (role, table, aux, kind) = (
+            cell(Some(row), 0),
+            cell(Some(row), 1),
+            cell(Some(row), 2),
+            cell(Some(row), 3),
+        );
+        if role == "parent" && table == name {
+            info.partition_key = Some(format!("{kind} ({aux})"));
+        } else if role == "part" && aux == name {
+            info.partitions.push(table);
+        }
+    }
+    info.partitions.sort();
+}
+
+/// Views, materialized views and functions whose SQL names `object`.
+async fn used_by(conn: &mut AsyncConnection, object: &DbObject) -> Vec<Dependency> {
+    let mut out = Vec::new();
+    let sources = [
+        (
+            ObjectKind::View,
+            "SELECT table_name, view_definition FROM information_schema.views",
+        ),
+        (
+            ObjectKind::MaterializedView,
+            "SELECT name, def FROM nusadb_matviews",
+        ),
+        (
+            ObjectKind::Function,
+            "SELECT name, body FROM nusadb_functions",
+        ),
+    ];
+    for (kind, sql) in sources {
+        let Ok(found) = rows(conn, sql, &[]).await else {
+            continue;
+        };
+        for row in &found {
+            let name = cell(Some(row), 0);
+            if name == object.name && kind == object.kind {
+                continue;
+            }
+            if mentions(&cell(Some(row), 1), &object.name)
+                && !out
+                    .iter()
+                    .any(|d: &Dependency| d.kind == kind && d.name == name)
+            {
+                out.push(Dependency { kind, name });
+            }
+        }
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+/// Tables, views and materialized views a view's query names.
+async fn uses(
+    conn: &mut AsyncConnection,
+    object: &DbObject,
+    definition: Option<&str>,
+) -> Vec<Dependency> {
+    let Some(definition) = definition else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if let Ok(found) = rows(
+        conn,
+        "SELECT table_name, table_type FROM information_schema.tables WHERE table_schema = $1",
+        std::slice::from_ref(&object.schema),
+    )
+    .await
+    {
+        for row in &found {
+            let name = cell(Some(row), 0);
+            let kind = if cell(Some(row), 1) == "VIEW" {
+                ObjectKind::View
+            } else {
+                ObjectKind::Table
+            };
+            if name != object.name && mentions(definition, &name) {
+                out.push(Dependency { kind, name });
+            }
+        }
+    }
+    if let Ok(found) = rows(conn, "SELECT name FROM nusadb_matviews", &[]).await {
+        for row in &found {
+            let name = cell(Some(row), 0);
+            if name != object.name
+                && mentions(definition, &name)
+                && !out.iter().any(|d: &Dependency| d.name == name)
+            {
+                out.push(Dependency {
+                    kind: ObjectKind::MaterializedView,
+                    name,
+                });
+            }
+        }
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
 /// The constraints of one table, foreign keys resolved to the table and columns they point at.
 async fn constraints(
     conn: &mut AsyncConnection,
@@ -1405,24 +1874,26 @@ impl ConnectionProbe for DriverProbe {
     }
 }
 
-/// How long a connection test may wait before it is reported as unreachable.
-///
-/// Without a bound, a host that silently drops packets leaves the banner on "Testing…" until
-/// the operating system gives up, which can be minutes.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
-
 /// Translate connection parameters into the driver's configuration.
 fn build_config(params: &ConnectionParams) -> Result<Config, String> {
+    // Behind an SSH host, the session goes to the local end of a tunnel.
+    let (host, port) = match &params.ssh {
+        Some(ssh) => (
+            "127.0.0.1".to_owned(),
+            crate::tunnel::local_port(ssh, &params.host, params.port)?,
+        ),
+        None => (params.host.clone(), params.port),
+    };
     let mut config = Config {
-        host: params.host.clone(),
-        port: params.port,
+        host,
+        port,
         user: params.user.clone(),
         database: params.database.clone(),
         // An empty password means trust-on-startup, which is a different handshake from an
         // empty SCRAM secret — so it is sent as no password rather than as "". The driver's
         // default carries a password, so this must be set explicitly either way.
         password: (!params.password.is_empty()).then(|| params.password.clone()),
-        connect_timeout: Some(CONNECT_TIMEOUT),
+        connect_timeout: Some(crate::prefs::connect_timeout()),
         ..Config::default()
     };
 
@@ -1446,6 +1917,7 @@ fn build_config(params: &ConnectionParams) -> Result<Config, String> {
 /// A handshake alone is not proof of a usable database — the role may authenticate and still
 /// be unable to run anything — so one trivial round trip is made before calling it reachable.
 async fn attempt(config: &Config, endpoint: &str) -> ProbeOutcome {
+    let started = Instant::now();
     let mut conn = match AsyncConnection::connect_config(config).await {
         Ok(conn) => conn,
         Err(error) => {
@@ -1454,10 +1926,27 @@ async fn attempt(config: &Config, endpoint: &str) -> ProbeOutcome {
             };
         },
     };
+    let connected = started.elapsed();
 
-    let outcome = match conn.query("SELECT 1").await {
-        Ok(_) => ProbeOutcome::Reachable {
-            detail: format!("{endpoint} answered: authenticated and serving queries."),
+    let outcome = match conn.query("SELECT version()").await {
+        Ok(result) => {
+            let version = result
+                .rows
+                .first()
+                .and_then(|r| r.values().first().and_then(render))
+                .unwrap_or_default();
+            ProbeOutcome::Reachable {
+                detail: format!(
+                    "Connected to {endpoint} in {} as {}. {}",
+                    crate::backend::format_elapsed(connected),
+                    config.user,
+                    if version.is_empty() {
+                        "The server answers queries.".to_owned()
+                    } else {
+                        format!("Server: {version}.")
+                    }
+                ),
+            }
         },
         Err(error) => ProbeOutcome::Failed {
             message: describe(&error),
@@ -1474,7 +1963,7 @@ fn describe(error: &Error) -> String {
     match error {
         Error::Io(inner) if inner.kind() == std::io::ErrorKind::TimedOut => format!(
             "No answer within {}s. Check the host, the port, and any firewall in between.",
-            CONNECT_TIMEOUT.as_secs()
+            crate::prefs::connect_timeout().as_secs()
         ),
         Error::Io(inner) if inner.kind() == std::io::ErrorKind::ConnectionRefused => {
             "Connection refused. Nothing is listening on that port.".to_owned()

@@ -29,6 +29,95 @@ pub struct Settings {
     /// Share of the Query screen's height the editor takes; the results get the rest.
     #[serde(default = "default_editor_share")]
     pub editor_share: f32,
+    /// "light", "dark" or "system" (follow the operating system). Empty in files written
+    /// before this setting existed: `dark` decides.
+    #[serde(default)]
+    pub theme: String,
+    /// Row heights in the grids and the navigator: "compact", "normal" or "comfortable".
+    #[serde(default = "default_density")]
+    pub density: String,
+    /// Line numbers beside the SQL editor.
+    #[serde(default = "yes")]
+    pub line_numbers: bool,
+    /// Long lines wrap in the SQL editor.
+    #[serde(default)]
+    pub word_wrap: bool,
+    /// Suggest names while typing.
+    #[serde(default = "yes")]
+    pub suggest: bool,
+    /// Format SQL writes keywords in upper case (else lower case).
+    #[serde(default = "yes")]
+    pub keyword_upper: bool,
+    /// A failing statement stops the rest of the script.
+    #[serde(default = "yes")]
+    pub stop_on_error: bool,
+    /// Ask before destructive statements on development servers too.
+    #[serde(default = "yes")]
+    pub confirm_dev: bool,
+    /// How the grids show NULL: "NULL", "null" or "empty".
+    #[serde(default = "default_null")]
+    pub null_text: String,
+    /// Alternate row shading in the grids.
+    #[serde(default = "yes")]
+    pub striped: bool,
+    /// CSV export separator: "comma", "semicolon" or "tab".
+    #[serde(default = "default_separator")]
+    pub csv_separator: String,
+    /// CSV export starts with a header row.
+    #[serde(default = "yes")]
+    pub csv_header: bool,
+    /// Navigator: list `information_schema`.
+    #[serde(default = "yes")]
+    pub show_system: bool,
+    /// Navigator: column types beside column names.
+    #[serde(default = "yes")]
+    pub column_types: bool,
+    /// Navigator: count the rows of every table when a Tables folder opens.
+    #[serde(default)]
+    pub count_rows: bool,
+    /// Every statement commits on its own (else the editor opens a transaction).
+    #[serde(default = "yes")]
+    pub auto_commit: bool,
+    /// Seconds a statement may run before the server cancels it; 0 for no limit.
+    #[serde(default)]
+    pub statement_timeout: u32,
+    /// Seconds to wait for a server when connecting.
+    #[serde(default = "default_connect")]
+    pub connect_timeout: u32,
+    /// Reopen the Query tabs that were open when Studio closed.
+    #[serde(default = "yes")]
+    pub restore_tabs: bool,
+    /// Open the last database again at startup.
+    #[serde(default = "yes")]
+    pub reopen_last: bool,
+    /// The database that was open last: server id and name.
+    #[serde(default)]
+    pub last_server: Option<u32>,
+    #[serde(default)]
+    pub last_database: String,
+    /// Show the confirmation before leaving with unsaved edits or an open transaction.
+    #[serde(default = "yes")]
+    pub confirm_exit: bool,
+}
+
+const fn default_connect() -> u32 {
+    8
+}
+
+const fn yes() -> bool {
+    true
+}
+
+fn default_density() -> String {
+    "normal".to_owned()
+}
+
+fn default_null() -> String {
+    "NULL".to_owned()
+}
+
+fn default_separator() -> String {
+    "comma".to_owned()
 }
 
 impl Default for Settings {
@@ -41,12 +130,36 @@ impl Default for Settings {
             result_rows: default_result_rows(),
             history: default_history(),
             editor_share: default_editor_share(),
+            theme: "light".to_owned(),
+            density: default_density(),
+            line_numbers: true,
+            word_wrap: false,
+            suggest: true,
+            keyword_upper: true,
+            stop_on_error: true,
+            confirm_dev: true,
+            null_text: default_null(),
+            striped: true,
+            csv_separator: default_separator(),
+            csv_header: true,
+            show_system: true,
+            column_types: true,
+            count_rows: false,
+            auto_commit: true,
+            statement_timeout: 0,
+            connect_timeout: default_connect(),
+            reopen_last: true,
+            restore_tabs: true,
+            last_server: None,
+            last_database: String::new(),
+            confirm_exit: true,
         }
     }
 }
 
+/// 0: keep every row; only a LIMIT in the SQL cuts a result.
 const fn default_result_rows() -> usize {
-    1_000
+    0
 }
 
 const fn default_history() -> usize {
@@ -71,12 +184,34 @@ impl Settings {
     pub fn sane(mut self) -> Self {
         self.editor_font = self.editor_font.clamp(10, 24);
         self.page_size = self.page_size.clamp(10, 10_000);
-        self.result_rows = self.result_rows.clamp(100, 100_000);
+        // Older versions cut every result at 1,000 rows by default; the choices now are All
+        // (only a LIMIT in the SQL cuts) or a large cap.
+        if ![0, 10_000, 100_000, 1_000_000].contains(&self.result_rows) {
+            self.result_rows = 0;
+        }
         self.history = self.history.clamp(10, 5_000);
         if !self.editor_share.is_finite() {
             self.editor_share = default_editor_share();
         }
         self.editor_share = self.editor_share.clamp(0.12, 0.85);
+        if !matches!(self.theme.as_str(), "light" | "dark" | "system") {
+            self.theme = if self.dark { "dark" } else { "light" }.to_owned();
+        }
+        if !matches!(self.density.as_str(), "compact" | "normal" | "comfortable") {
+            self.density = default_density();
+        }
+        if !matches!(self.null_text.as_str(), "NULL" | "null" | "empty") {
+            self.null_text = default_null();
+        }
+        if ![0, 30, 300, 1800].contains(&self.statement_timeout) {
+            self.statement_timeout = 0;
+        }
+        if ![5, 8, 15, 30].contains(&self.connect_timeout) {
+            self.connect_timeout = default_connect();
+        }
+        if !matches!(self.csv_separator.as_str(), "comma" | "semicolon" | "tab") {
+            self.csv_separator = default_separator();
+        }
         self
     }
 }
@@ -135,5 +270,20 @@ mod tests {
         std::fs::write(&path, "not json").unwrap();
         assert!(!load(&path).dark, "unreadable: light");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn old_files_keep_their_theme_and_unknown_choices_fall_back() {
+        let old: Settings = serde_json::from_str(r#"{"dark": true}"#).unwrap();
+        let old = old.sane();
+        assert_eq!(old.theme, "dark");
+        assert!(old.line_numbers && old.suggest && old.stop_on_error && old.csv_header);
+        let odd: Settings =
+            serde_json::from_str(r#"{"theme": "neon", "null_text": "?", "csv_separator": "|"}"#)
+                .unwrap();
+        let odd = odd.sane();
+        assert_eq!(odd.theme, "light");
+        assert_eq!(odd.null_text, "NULL");
+        assert_eq!(odd.csv_separator, "comma");
     }
 }

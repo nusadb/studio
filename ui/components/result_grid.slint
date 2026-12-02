@@ -1,5 +1,6 @@
 import { ScrollView } from "std-widgets.slint";
-import { Theme, Metrics } from "../theme.slint";
+import { Theme, Metrics, Prefs, PaletteStore, GridHelp } from "../theme.slint";
+import { DatePickerPopup } from "std-widgets.slint";
 import { GridColumn, GridRow } from "../models.slint";
 import { Icon } from "icon.slint";
 import { Keys } from "../keys.slint";
@@ -33,6 +34,11 @@ global Grid {
 export component ResultGrid inherits Rectangle {
     in property <[GridColumn]> columns;
     in property <[GridRow]> rows;
+    // Room for the row numbers: wider for six or seven digits.
+    property <length> gutter: root.first-row + root.rows.length >= 1000000 ? 72px : root.first-row + root.rows.length >= 100000 ? 64px : root.first-row + root.rows.length >= 10000 ? 56px : Grid.gutter-w;
+    // The rows drawn: those in view and a few either side.
+    property <int> drawn-from: max(0, floor(-body.viewport-y / root.row-h) - 3);
+    property <int> drawn-count: max(0, min(root.rows.length - root.drawn-from, ceil(body.visible-height / root.row-h) + 6));
     // 1-based number of the first row, for paged views.
     in property <int> first-row: 1;
     in-out property <int> selected-row: -1;
@@ -40,6 +46,16 @@ export component ResultGrid inherits Rectangle {
     // The other corner of a block selection; -1 when one cell is selected.
     in-out property <int> anchor-row: -1;
     in-out property <int> anchor-col: -1;
+    // Which columns are foreign keys ("Go to referenced row"); empty where none are known.
+    in property <[bool]> fk-columns;
+    // Leading columns kept in view while scrolling sideways ("Freeze up to here"); 0 for none.
+    in-out property <int> frozen: 0;
+    // Another result has other columns: nothing stays frozen.
+    changed columns => {
+        root.frozen = 0;
+    }
+    property <length> frozen-w: root.frozen > 0 && root.frozen <= root.columns.length
+        ? root.columns[root.frozen - 1].offset + root.columns[root.frozen - 1].width : 0px;
     // Clicking a header asks for an ordering; the owner decides how (locally or on the server).
     in property <bool> sortable: true;
     in property <bool> editable;
@@ -75,7 +91,7 @@ export component ResultGrid inherits Rectangle {
     in-out property <bool> editing;
     in-out property <string> edit-text;
 
-    property <length> content-w: Grid.gutter-w + root.columns-width;
+    property <length> content-w: root.gutter + root.columns-width;
     property <length> row-h: Metrics.grid-row-h;
 
     // Bumped by the owner to hand the keyboard to the grid.
@@ -100,10 +116,10 @@ export component ResultGrid inherits Rectangle {
             body.viewport-y = -(top + root.row-h - body.visible-height);
         }
         if (root.selected-col >= 0 && root.selected-col < root.columns.length) {
-            let left = Grid.gutter-w + root.columns[root.selected-col].offset;
+            let left = root.gutter + root.columns[root.selected-col].offset;
             let right = left + root.columns[root.selected-col].width;
-            if (left - Grid.gutter-w < -body.viewport-x) {
-                body.viewport-x = -(left - Grid.gutter-w);
+            if (left - root.gutter < -body.viewport-x) {
+                body.viewport-x = -(left - root.gutter);
             } else if (right > -body.viewport-x + body.visible-width) {
                 body.viewport-x = -(right - body.visible-width);
             }
@@ -161,17 +177,39 @@ export component ResultGrid inherits Rectangle {
     property <int> menu-col;
     property <[string]> cell-items: root.editable
         ? (root.filterable
-            ? ["Copy", "Copy with headers", "Copy as INSERT", "Copy as Markdown", "Paste", "-", "Set NULL", "Revert", "-", "Filter by this value", "Hide column"]
-            : ["Copy", "Copy with headers", "Copy as INSERT", "Copy as Markdown", "Paste", "-", "Set NULL", "Revert", "-", "Hide column"])
+            ? ["Open record view", "Go to referenced row", "-", "Copy", "Copy with headers", "Copy as INSERT", "Copy as Markdown", "Paste", "-", "Set NULL", "Pick a date…", "Revert", "-", "Filter by this value", "Hide column"]
+            : ["Open record view", "Go to referenced row", "-", "Copy", "Copy with headers", "Copy as INSERT", "Copy as Markdown", "Paste", "-", "Set NULL", "Pick a date…", "Revert", "-", "Hide column"])
         : (root.filterable
-            ? ["Copy", "Copy with headers", "Copy as INSERT", "Copy as Markdown", "-", "Filter by this value", "Hide column"]
-            : ["Copy", "Copy with headers", "Copy as INSERT", "Copy as Markdown", "-", "Hide column"]);
+            ? ["Open record view", "Go to referenced row", "-", "Copy", "Copy with headers", "Copy as INSERT", "Copy as Markdown", "-", "Filter by this value", "Hide column"]
+            : ["Open record view", "Go to referenced row", "-", "Copy", "Copy with headers", "Copy as INSERT", "Copy as Markdown", "-", "Hide column"]);
     property <[string]> header-items: root.has-hidden
-        ? ["Sort ascending", "Sort descending", "-", "Copy column name", "Fit width", "Hide column", "Show all columns"]
-        : ["Sort ascending", "Sort descending", "-", "Copy column name", "Fit width", "Hide column"];
+        ? ["Sort ascending", "Sort descending", "-", "Copy column name", "Fit width", "Hide column", "Show all columns", "-", root.frozen > 0 ? "Unfreeze columns" : "Freeze up to here"]
+        : ["Sort ascending", "Sort descending", "-", "Copy column name", "Fit width", "Hide column", "-", root.frozen > 0 ? "Unfreeze columns" : "Freeze up to here"];
     property <[string]> menu-items: root.menu-header ? root.header-items : root.cell-items;
 
+    // Entries that only make sense for some cells.
+    property <string> picked-kind: root.selected-col >= 0 && root.selected-col < root.columns.length
+        ? root.columns[root.selected-col].kind : "";
+    pure function item-on(label: string) -> bool {
+        if (label == "Go to referenced row") {
+            return root.selected-col >= 0 && root.selected-col < root.fk-columns.length && root.fk-columns[root.selected-col];
+        }
+        if (label == "Pick a date…") {
+            return root.editable && (root.picked-kind == "date" || root.picked-kind == "timestamp" || root.picked-kind == "timestamptz");
+        }
+        return true;
+    }
+
     function menu-pick(label: string) {
+        if (label == "Open record view") {
+            root.action("record", root.selected-row, root.selected-col, root.selected-row, root.selected-col);
+        }
+        if (label == "Go to referenced row") {
+            root.action("follow-fk", root.selected-row, root.selected-col, root.selected-row, root.selected-col);
+        }
+        if (label == "Pick a date…") {
+            date-popup.show();
+        }
         if (label == "Copy") { root.act("copy"); }
         if (label == "Copy with headers") { root.act("copy-headers"); }
         if (label == "Copy as INSERT") { root.act("copy-insert"); }
@@ -188,6 +226,8 @@ export component ResultGrid inherits Rectangle {
         }
         if (label == "Show all columns") { root.action("show-all", -1, -1, -1, -1); }
         if (label == "Fit width") { root.column-fit(root.menu-col); }
+        if (label == "Freeze up to here") { root.frozen = root.menu-col + 1; }
+        if (label == "Unfreeze columns") { root.frozen = 0; }
         if (label == "Sort ascending") { root.action("sort-asc", -1, root.menu-col, -1, root.menu-col); }
         if (label == "Sort descending") { root.action("sort-desc", -1, root.menu-col, -1, root.menu-col); }
         if (label == "Copy column name") { root.action("copy-name", -1, root.menu-col, -1, root.menu-col); }
@@ -232,7 +272,7 @@ export component ResultGrid inherits Rectangle {
         root.editing = true;
     }
 
-    function current-text() -> string {
+    pure function current-text() -> string {
         if (root.selected-row < 0 || root.selected-col < 0 || root.selected-row >= root.rows.length) {
             return "";
         }
@@ -266,6 +306,10 @@ export component ResultGrid inherits Rectangle {
         focus-on-click: false;
 
         capture-key-pressed(event) => {
+            if ((event.modifiers.control || event.modifiers.meta) && (event.text == "k" || event.text == "K")) {
+                PaletteStore.open = true;
+                return accept;
+            }
             if (!root.editing) {
                 return reject;
             }
@@ -407,7 +451,7 @@ export component ResultGrid inherits Rectangle {
             alignment: start;
 
             Rectangle {
-                width: Grid.gutter-w;
+                width: root.gutter;
 
                 Rectangle {
                     x: parent.width - 1px;
@@ -504,6 +548,45 @@ export component ResultGrid inherits Rectangle {
                 }
             }
         }
+
+        // Frozen columns stay at the left edge, over the ones scrolled under them.
+        if root.frozen > 0: Rectangle {
+            x: 0;
+            width: root.gutter + root.frozen-w;
+            height: parent.height - 1px;
+            background: Theme.card;
+
+            for column[c] in root.columns: Rectangle {
+                x: root.gutter + column.offset;
+                width: column.width;
+                visible: c < root.frozen && column.width > 0;
+                clip: true;
+
+                Text {
+                    x: Metrics.s2;
+                    width: parent.width - 2 * Metrics.s2;
+                    height: parent.height;
+                    text: column.name;
+                    color: column.sort != "" ? Theme.primary : Theme.foreground;
+                    font-size: Metrics.text-sm;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                Rectangle {
+                    x: parent.width - 1px;
+                    width: 1px;
+                    background: Theme.border;
+                }
+            }
+
+            Rectangle {
+                x: parent.width - 2px;
+                width: 2px;
+                background: Theme.primary.with-alpha(0.5);
+            }
+        }
     }
 
     body := ScrollView {
@@ -524,20 +607,24 @@ export component ResultGrid inherits Rectangle {
             }
         }
 
-        for row[r] in root.rows: Rectangle {
+        // Only the rows in view (and a few either side) are drawn; the model makes a row's cells
+        // when it is asked for them, so any number of rows scrolls smoothly.
+        for i in root.drawn-count: row-item := Rectangle {
+            property <int> r: root.drawn-from + i;
+            property <GridRow> line: root.rows[self.r];
             x: 0;
-            y: r * root.row-h;
+            y: row-item.r * root.row-h;
             width: max(body.visible-width, root.content-w);
             height: root.row-h;
-            background: r == root.selected-row ? Theme.primary.with-alpha(0.08)
-                : Math.mod(r, 2) == 1 ? Theme.zebra
+            background: row-item.r == root.selected-row ? Theme.primary.with-alpha(0.08)
+                : Prefs.striped && Math.mod(row-item.r, 2) == 1 ? Theme.zebra
                 : Colors.transparent;
 
             HorizontalLayout {
                 alignment: start;
 
                 Rectangle {
-                    width: Grid.gutter-w;
+                    width: root.gutter;
                     background: Theme.card;
 
                     Rectangle {
@@ -556,17 +643,17 @@ export component ResultGrid inherits Rectangle {
                             }
                             root.commit();
                             if (!e.modifiers.shift || root.anchor-row < 0) {
-                                root.anchor-row = e.modifiers.shift ? root.selected-row : r;
+                                root.anchor-row = e.modifiers.shift ? root.selected-row : row-item.r;
                             }
                             root.anchor-col = root.columns.length - 1;
-                            root.select-to(r, 0, true);
+                            root.select-to(row-item.r, 0, true);
                             keys.focus();
                         }
                     }
 
                     Text {
                         x: parent.width - self.width - Metrics.s2;
-                        text: root.first-row + r;
+                        text: root.first-row + row-item.r;
                         color: Theme.gutter-fg;
                         font-size: Metrics.text-xs;
                         font-family: Metrics.font-mono;
@@ -575,12 +662,12 @@ export component ResultGrid inherits Rectangle {
                     }
                 }
 
-                for cell[c] in row.cells: Rectangle {
+                for cell[c] in row-item.line.cells: Rectangle {
                     width: c < root.columns.length ? root.columns[c].width : 120px;
                     visible: self.width > 0;
                     clip: true;
-                    property <bool> picked: r == root.selected-row && c == root.selected-col;
-                    property <bool> blocked: root.in-block(r, c);
+                    property <bool> picked: row-item.r == root.selected-row && c == root.selected-col;
+                    property <bool> blocked: root.in-block(row-item.r, c);
                     // Staged edits are tinted so unsaved work is visible at a glance.
                     background: cell.state == "edited" ? Theme.warning.with-alpha(0.16)
                         : cell.state == "deleted" ? Theme.destructive.with-alpha(0.12)
@@ -598,17 +685,17 @@ export component ResultGrid inherits Rectangle {
                                 return;
                             }
                             if (e.button == PointerEventButton.left) {
-                                if (!(r == root.selected-row && c == root.selected-col)) {
+                                if (!(row-item.r == root.selected-row && c == root.selected-col)) {
                                     root.commit();
                                 }
-                                root.select-to(r, c, e.modifiers.shift);
+                                root.select-to(row-item.r, c, e.modifiers.shift);
                                 keys.focus();
                             }
                             if (e.button == PointerEventButton.right) {
                                 root.commit();
                                 // A right-click inside the block keeps it; elsewhere it picks.
-                                if (!root.in-block(r, c)) {
-                                    root.select(r, c);
+                                if (!root.in-block(row-item.r, c)) {
+                                    root.select(row-item.r, c);
                                 }
                                 keys.focus();
                                 root.menu-header = false;
@@ -619,7 +706,7 @@ export component ResultGrid inherits Rectangle {
                         }
                         moved => {
                             if (self.pressed) {
-                                let tr = r + floor(self.mouse-y / root.row-h);
+                                let tr = row-item.r + floor(self.mouse-y / root.row-h);
                                 let tc = root.col-at(root.columns[c].offset + self.mouse-x);
                                 if (tr != root.selected-row || tc != root.selected-col) {
                                     root.select-to(tr, tc, true);
@@ -627,11 +714,11 @@ export component ResultGrid inherits Rectangle {
                             }
                         }
                         double-clicked => {
-                            root.select(r, c);
+                            root.select(row-item.r, c);
                             if (root.editable) {
                                 root.start-edit(root.current-text());
                             } else {
-                                root.open-cell(r, c);
+                                root.open-cell(row-item.r, c);
                             }
                         }
                     }
@@ -645,11 +732,11 @@ export component ResultGrid inherits Rectangle {
                         background: Theme.destructive.with-alpha(0.7);
                     }
 
-                    if !(r == root.selected-row && c == root.selected-col && root.editing): Text {
+                    if !(row-item.r == root.selected-row && c == root.selected-col && root.editing): Text {
                         x: Metrics.s2;
                         width: parent.width - 2 * Metrics.s2 - (cell.long ? 12px : 0px);
                         height: parent.height;
-                        text: cell.state == "default" ? "DEFAULT" : cell.null ? "NULL" : cell.text;
+                        text: cell.state == "default" ? "DEFAULT" : cell.null ? (Prefs.null-text == "empty" ? "" : Prefs.null-text) : cell.text;
                         color: cell.state == "deleted" ? Theme.muted-fg
                             : cell.null || cell.state == "default" ? Theme.gutter-fg
                             : Theme.foreground;
@@ -663,7 +750,7 @@ export component ResultGrid inherits Rectangle {
                     }
 
                     // A value with line breaks says so; it is edited in the panel.
-                    if cell.long && !(r == root.selected-row && c == root.selected-col && root.editing): Text {
+                    if cell.long && !(row-item.r == root.selected-row && c == root.selected-col && root.editing): Text {
                         x: parent.width - 14px;
                         height: parent.height;
                         text: "¶";
@@ -673,7 +760,7 @@ export component ResultGrid inherits Rectangle {
                     }
 
                     // ── Inline editor ────────────────────────────────────────
-                    if r == root.selected-row && c == root.selected-col && root.editing: Rectangle {
+                    if row-item.r == root.selected-row && c == root.selected-col && root.editing: Rectangle {
                         background: Theme.input-bg;
                         border-width: 2px;
                         border-color: Theme.primary;
@@ -723,6 +810,79 @@ export component ResultGrid inherits Rectangle {
                     }
                 }
             }
+
+            // The frozen columns of this row, pinned to the visible left edge.
+            if root.frozen > 0: Rectangle {
+                x: -body.viewport-x;
+                width: root.gutter + root.frozen-w;
+                height: parent.height;
+                background: Theme.background;
+
+                Rectangle {
+                    background: row-item.background;
+                }
+
+                Rectangle {
+                    x: 0;
+                    width: root.gutter;
+                    background: Theme.card;
+
+                    Text {
+                        x: parent.width - self.width - Metrics.s2;
+                        text: root.first-row + row-item.r;
+                        color: Theme.gutter-fg;
+                        font-size: Metrics.text-xs;
+                        font-family: Metrics.font-mono;
+                        vertical-alignment: center;
+                        height: parent.height;
+                    }
+                }
+
+                for cell[c] in row-item.line.cells: Rectangle {
+                    x: c < root.columns.length ? root.gutter + root.columns[c].offset : 0px;
+                    width: c < root.columns.length ? root.columns[c].width : 0px;
+                    visible: c < root.frozen && self.width > 0;
+                    clip: true;
+                    background: row-item.r == root.selected-row && c == root.selected-col ? Theme.primary.with-alpha(0.14)
+                        : root.in-block(row-item.r, c) ? Theme.primary.with-alpha(0.14) : Colors.transparent;
+                    border-width: row-item.r == root.selected-row && c == root.selected-col ? 1px : 0px;
+                    border-color: Theme.primary;
+
+                    Text {
+                        x: Metrics.s2;
+                        width: parent.width - 2 * Metrics.s2;
+                        height: parent.height;
+                        text: cell.state == "default" ? "DEFAULT" : cell.null ? (Prefs.null-text == "empty" ? "" : Prefs.null-text) : cell.text;
+                        color: cell.null || cell.state == "default" ? Theme.gutter-fg : Theme.foreground;
+                        font-italic: cell.null || cell.state == "default";
+                        font-size: Metrics.text-sm;
+                        font-family: Metrics.font-mono;
+                        vertical-alignment: center;
+                        horizontal-alignment: (c < root.columns.length && root.columns[c].numeric && !cell.null) ? right : left;
+                        overflow: elide;
+                    }
+
+                    TouchArea {
+                        pointer-event(e) => {
+                            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                                root.commit();
+                                root.select-to(row-item.r, c, e.modifiers.shift);
+                                keys.focus();
+                            }
+                        }
+                        double-clicked => {
+                            root.select(row-item.r, c);
+                            root.open-cell(row-item.r, c);
+                        }
+                    }
+                }
+
+                Rectangle {
+                    x: parent.width - 2px;
+                    width: 2px;
+                    background: Theme.primary.with-alpha(0.5);
+                }
+            }
         }
     }
     }
@@ -759,7 +919,8 @@ export component ResultGrid inherits Rectangle {
                 height: self.preferred-height;
 
                 for label in root.menu-items: Rectangle {
-                    height: label == "-" ? 9px : 26px;
+                    visible: root.item-on(label);
+                    height: !root.item-on(label) ? 0px : label == "-" ? 9px : 26px;
 
                     if label == "-": Rectangle {
                         x: 8px;
@@ -798,6 +959,27 @@ export component ResultGrid inherits Rectangle {
                     }
                 }
             }
+        }
+    }
+
+    // A calendar for a date or timestamp cell; the time of a timestamp is kept.
+    date-popup := DatePickerPopup {
+        x: min(root.menu-x, root.width - self.width - 4px);
+        y: max(0px, min(root.menu-y, root.height - self.height - 4px));
+        title: "Pick a date";
+        date: {
+            year: GridHelp.part(root.current-text(), 0),
+            month: GridHelp.part(root.current-text(), 1),
+            day: GridHelp.part(root.current-text(), 2),
+        };
+        canceled => {
+            self.close();
+        }
+        accepted(date) => {
+            self.close();
+            root.commit-edit(root.selected-row, root.selected-col,
+                GridHelp.with-date(root.current-text(), date.year, date.month, date.day));
+            keys.focus();
         }
     }
 }

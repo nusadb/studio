@@ -197,6 +197,28 @@ export component Icon inherits Rectangle {
         commands: "M 7 2.6 C 9.4 2.6 11.4 4.6 11.4 7 C 11.4 9.4 9.4 11.4 7 11.4 C 4.6 11.4 2.6 9.4 2.6 7 C 2.6 4.6 4.6 2.6 7 2.6 Z M 10.3 10.3 L 13.8 13.8";
     }
 
+    if root.name == "zoom-in": Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        stroke: root.tint;
+        stroke-width: 1.3px;
+        fill: Colors.transparent;
+        commands: "M 7 2.6 C 9.4 2.6 11.4 4.6 11.4 7 C 11.4 9.4 9.4 11.4 7 11.4 C 4.6 11.4 2.6 9.4 2.6 7 C 2.6 4.6 4.6 2.6 7 2.6 Z M 10.3 10.3 L 13.8 13.8 M 5 7 L 9 7 M 7 5 L 7 9";
+    }
+
+    if root.name == "zoom-out": Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        stroke: root.tint;
+        stroke-width: 1.3px;
+        fill: Colors.transparent;
+        commands: "M 7 2.6 C 9.4 2.6 11.4 4.6 11.4 7 C 11.4 9.4 9.4 11.4 7 11.4 C 4.6 11.4 2.6 9.4 2.6 7 C 2.6 4.6 4.6 2.6 7 2.6 Z M 10.3 10.3 L 13.8 13.8 M 5 7 L 9 7";
+    }
+
     if root.name == "refresh": Path {
         width: 100%;
         height: 100%;
@@ -358,15 +380,16 @@ export component Icon inherits Rectangle {
         commands: "M 8 2.4 C 5.6 2.4 4.6 4.4 4.6 6.9 L 4.6 10 L 3.2 11.4 L 12.8 11.4 L 11.4 10 L 11.4 6.9 C 11.4 4.4 10.4 2.4 8 2.4 Z M 6.6 11.4 C 6.6 13.1 9.4 13.1 9.4 11.4";
     }
 
+    // A gear: eight flat teeth around a hole.
     if root.name == "settings": Path {
         width: 100%;
         height: 100%;
         viewbox-width: 16;
         viewbox-height: 16;
         stroke: root.tint;
-        stroke-width: 1.2px;
+        stroke-width: 1.15px;
         fill: Colors.transparent;
-        commands: "M 8 5.6 C 6.7 5.6 5.6 6.7 5.6 8 C 5.6 9.3 6.7 10.4 8 10.4 C 9.3 10.4 10.4 9.3 10.4 8 C 10.4 6.7 9.3 5.6 8 5.6 Z M 8 1.8 L 8 3.6 M 8 12.4 L 8 14.2 M 1.8 8 L 3.6 8 M 12.4 8 L 14.2 8 M 3.6 3.6 L 4.9 4.9 M 11.1 11.1 L 12.4 12.4 M 12.4 3.6 L 11.1 4.9 M 4.9 11.1 L 3.6 12.4";
+        commands: "M 6.67 3.03 L 7.00 1.32 L 9.00 1.32 L 9.33 3.03 L 10.58 3.54 L 12.02 2.57 L 13.43 3.98 L 12.46 5.43 L 12.97 6.67 L 14.68 7.00 L 14.68 9.00 L 12.97 9.33 L 12.46 10.57 L 13.43 12.02 L 12.02 13.43 L 10.58 12.46 L 9.33 12.97 L 9.00 14.68 L 7.00 14.68 L 6.67 12.97 L 5.43 12.46 L 3.98 13.43 L 2.57 12.02 L 3.54 10.57 L 3.03 9.33 L 1.32 9.00 L 1.32 7.00 L 3.03 6.67 L 3.54 5.42 L 2.57 3.98 L 3.98 2.57 L 5.42 3.54 Z M 10.10 8 A 2.1 2.1 0 1 1 5.90 8 A 2.1 2.1 0 1 1 10.10 8 Z";
     }
 
     if root.name == "sun": Path {
@@ -522,5 +545,160 @@ export component Icon inherits Rectangle {
         stroke-width: 1.2px;
         fill: Colors.transparent;
         commands: "M 2.5 3.5 L 13.5 3.5 L 13.5 12.5 L 2.5 12.5 Z M 2.5 6.5 L 13.5 6.5 M 6 9.5 L 10 9.5";
+    }
+
+    // ── Navigator folders, table parts and menu actions ──────────────────────
+    if root.name == "folder": Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        stroke: root.tint;
+        stroke-width: 1.2px;
+        fill: root.tint.transparentize(0.8);
+        commands: "M 2 4 L 6.2 4 L 7.6 5.5 L 14 5.5 L 14 12.5 L 2 12.5 Z";
+    }
+
+    if root.name == "key": Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        stroke: root.tint;
+        stroke-width: 1.2px;
+        fill: Colors.transparent;
+        commands: "M 2.5 8 A 2.6 2.6 0 1 0 7.7 8 A 2.6 2.6 0 1 0 2.5 8 Z M 7.7 8 L 13.8 8 M 12 8 L 12 10.6 M 10 8 L 10 10";
+    }
+
+    if root.name == "check": Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        stroke: root.tint;
+        stroke-width: 1.2px;
+        fill: Colors.transparent;
+        commands: "M 3.2 8.6 L 6.4 11.6 L 12.8 4.6";
+    }
+
+    if root.name == "bolt": Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        stroke: root.tint;
+        stroke-width: 1.2px;
+        fill: Colors.transparent;
+        commands: "M 9.2 2 L 4 9.2 L 8 9.2 L 6.8 14 L 12 6.8 L 8 6.8 Z";
+    }
+
+    if root.name == "info": Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        stroke: root.tint;
+        stroke-width: 1.2px;
+        fill: Colors.transparent;
+        commands: "M 2 8 A 6 6 0 1 0 14 8 A 6 6 0 1 0 2 8 Z M 8 7.2 L 8 11.4 M 8 4.6 L 8 5.4";
+    }
+
+    if root.name == "monitor": Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        stroke: root.tint;
+        stroke-width: 1.2px;
+        fill: Colors.transparent;
+        commands: "M 1.8 8 L 4.8 8 L 6.4 4 L 9.6 12 L 11.2 8 L 14.2 8";
+    }
+
+    if root.name == "pencil": Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        stroke: root.tint;
+        stroke-width: 1.2px;
+        fill: Colors.transparent;
+        commands: "M 3 13 L 3.6 10.4 L 10.8 3.2 L 12.8 5.2 L 5.6 12.4 Z M 9.4 4.6 L 11.4 6.6";
+    }
+
+    if root.name == "trash": Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        stroke: root.tint;
+        stroke-width: 1.2px;
+        fill: Colors.transparent;
+        commands: "M 2.8 4.5 L 13.2 4.5 M 6.4 4.5 L 6.4 2.6 L 9.6 2.6 L 9.6 4.5 M 4.4 4.5 L 5 13.4 L 11 13.4 L 11.6 4.5 M 7 7 L 7 11 M 9 7 L 9 11";
+    }
+
+    if root.name == "unplug": Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        stroke: root.tint;
+        stroke-width: 1.2px;
+        fill: Colors.transparent;
+        commands: "M 6 2 L 6 5.5 M 10 2 L 10 5.5 M 3.8 5.5 L 12.2 5.5 L 12.2 8.4 C 12.2 10.7 10.3 12.6 8 12.6 C 5.7 12.6 3.8 10.7 3.8 8.4 Z M 8 12.6 L 8 14.5 M 2 2 L 14 14";
+    }
+
+    if root.name == "upload": Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        stroke: root.tint;
+        stroke-width: 1.2px;
+        fill: Colors.transparent;
+        commands: "M 8 10.5 L 8 2.6 M 5 5.6 L 8 2.6 L 11 5.6 M 3 11.5 L 3 13.5 L 13 13.5 L 13 11.5";
+    }
+
+    if root.name == "reconnect": Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        stroke: root.tint;
+        stroke-width: 1.2px;
+        fill: Colors.transparent;
+        commands: "M 12.8 6 A 5 5 0 0 0 3.6 5 M 3.2 2.6 L 3.6 5 L 6 4.8 M 3.2 10 A 5 5 0 0 0 12.4 11 M 12.8 13.4 L 12.4 11 L 10 11.2";
+    }
+
+    if root.name == "tag": Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        stroke: root.tint;
+        stroke-width: 1.2px;
+        fill: Colors.transparent;
+        commands: "M 2.5 2.5 L 8 2.5 L 14 8.5 L 8.5 14 L 2.5 8 Z M 5 5 L 5.6 5.6";
+    }
+
+    if root.name == "role": Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        stroke: root.tint;
+        stroke-width: 1.2px;
+        fill: Colors.transparent;
+        commands: "M 5.4 5.4 A 2.6 2.6 0 1 0 10.6 5.4 A 2.6 2.6 0 1 0 5.4 5.4 Z M 2.8 13.6 C 3.2 10.8 5.2 9.4 8 9.4 C 10.8 9.4 12.8 10.8 13.2 13.6";
+    }
+
+    if root.name == "star": Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        stroke: root.tint;
+        stroke-width: 1.2px;
+        fill: Colors.transparent;
+        commands: "M 8 2.2 L 9.8 6 L 13.8 6.4 L 10.8 9.1 L 11.7 13.2 L 8 11.1 L 4.3 13.2 L 5.2 9.1 L 2.2 6.4 L 6.2 6 Z";
     }
 }

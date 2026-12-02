@@ -1,4 +1,4 @@
-import { Theme, Metrics } from "../theme.slint";
+import { Theme, Metrics, CellPreview } from "../theme.slint";
 import { Keys } from "../keys.slint";
 import { Icon } from "icon.slint";
 import { AppButton } from "app_button.slint";
@@ -152,6 +152,25 @@ export component CellViewer inherits Rectangle {
                     }
                 }
 
+                // A binary value reads as a hex dump, or as the picture it is.
+                if CellPreview.binary: HorizontalLayout {
+                    spacing: 2px;
+                    alignment: center;
+
+                    for m in CellPreview.has-picture ? ["image", "hex", "text"] : ["hex", "text"]: VerticalLayout {
+                        alignment: center;
+
+                        AppButton {
+                            label: m == "image" ? "Image" : m == "hex" ? "Hex" : "Text";
+                            variant: CellPreview.mode == m ? "secondary" : "ghost";
+                            size: "sm";
+                            clicked => {
+                                CellPreview.mode = m;
+                            }
+                        }
+                    }
+                }
+
                 VerticalLayout {
                     alignment: center;
 
@@ -197,8 +216,32 @@ export component CellViewer inherits Rectangle {
                 }
             }
 
-            Rectangle {
+            if CellPreview.binary && CellPreview.mode == "image": Image {
                 vertical-stretch: 1;
+                source: CellPreview.picture;
+                image-fit: contain;
+                horizontal-alignment: left;
+            }
+
+            if CellPreview.binary && CellPreview.mode == "hex": Flickable {
+                vertical-stretch: 1;
+                viewport-height: max(self.height, hex-text.preferred-height);
+
+                hex-text := Text {
+                    width: parent.width;
+                    text: CellPreview.hex;
+                    color: Theme.foreground;
+                    font-size: Metrics.text-xs;
+                    font-family: Metrics.font-mono;
+                    vertical-alignment: top;
+                }
+            }
+
+            Rectangle {
+                property <bool> shown: !CellPreview.binary || CellPreview.mode == "text";
+                visible: self.shown;
+                max-height: self.shown ? 100000px : 0px;
+                vertical-stretch: self.shown ? 1 : 0;
                 border-radius: Metrics.radius-sm;
                 border-width: root.editable ? 1px : 0px;
                 border-color: body.has-focus ? Theme.primary : Theme.border;

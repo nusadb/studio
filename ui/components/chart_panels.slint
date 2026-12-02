@@ -1,0 +1,215 @@
+// The panels around the chart's plot: the overview bar under it and the legend beside it.
+import { Theme, Metrics } from "../theme.slint";
+import { ChartStore } from "../stores.slint";
+import { AppButton } from "app_button.slint";
+import { Tip } from "tooltip.slint";
+import { ChartInk } from "chart_controls.slint";
+
+// The window along X: where it is, a thumb to drag, zoom buttons and a way back to all of it.
+export component ChartOverview inherits Rectangle {
+    HorizontalLayout {
+        spacing: Metrics.s2;
+
+        Text {
+            min-width: 150px;
+            text: ChartStore.zoomed ? ChartStore.view-label : ChartStore.view-label + " · scroll to zoom";
+            color: Theme.muted-fg;
+            font-size: Metrics.text-xs;
+            vertical-alignment: center;
+            horizontal-stretch: 0;
+        }
+
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+
+            track := Rectangle {
+                height: 10px;
+                border-radius: 5px;
+                background: Theme.muted;
+
+                // A click on the track centres the window there.
+                TouchArea {
+                    mouse-cursor: MouseCursor.pointer;
+                    clicked => {
+                        ChartStore.view-at(self.mouse-x / track.width - (ChartStore.view-to - ChartStore.view-from) / 2);
+                    }
+                }
+
+                Rectangle {
+                    x: ChartStore.view-from * track.width;
+                    width: max(14px, (ChartStore.view-to - ChartStore.view-from) * track.width);
+                    height: parent.height;
+                    border-radius: 5px;
+                    background: thumb-touch.pressed ? Theme.primary : thumb-touch.has-hover ? Theme.primary.with-alpha(0.7) : Theme.primary.with-alpha(0.45);
+
+                    thumb-touch := TouchArea {
+                        mouse-cursor: ChartStore.zoomed ? MouseCursor.grab : MouseCursor.default;
+                        moved => {
+                            if (self.pressed) {
+                                ChartStore.view-at(ChartStore.view-from + (self.mouse-x - self.pressed-x) / track.width);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+
+            AppButton {
+                icon: "zoom-in";
+                tooltip: "Zoom in";
+                variant: "ghost";
+                size: "sm";
+                clicked => {
+                    ChartStore.zoom(0.5, 0.5);
+                }
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+
+            AppButton {
+                icon: "zoom-out";
+                tooltip: "Zoom out";
+                variant: "ghost";
+                size: "sm";
+                enabled: ChartStore.zoomed;
+                clicked => {
+                    ChartStore.zoom(0.5, 2);
+                }
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+
+            AppButton {
+                label: "Show all";
+                tooltip: "Show the whole X range (double-click the chart)";
+                variant: "ghost";
+                size: "sm";
+                enabled: ChartStore.zoomed;
+                clicked => {
+                    ChartStore.reset-view();
+                }
+            }
+        }
+    }
+}
+
+// Beside the plot: the colour scale, one entry per series or slice, and the summary figures.
+export component ChartLegend inherits Rectangle {
+    VerticalLayout {
+        padding: Metrics.s3;
+        padding-top: 30px;
+        spacing: 6px;
+        alignment: start;
+
+        if ChartStore.heat-lo != "": VerticalLayout {
+            spacing: 4px;
+            padding-bottom: 10px;
+
+            Text {
+                text: ChartStore.heat-title;
+                color: Theme.foreground;
+                font-size: Metrics.text-sm;
+                overflow: elide;
+            }
+
+            Rectangle {
+                height: 10px;
+                border-radius: 2px;
+                background: @linear-gradient(90deg, Theme.primary.with-alpha(0.1) 0%, Theme.primary 100%);
+            }
+
+            HorizontalLayout {
+                Text {
+                    text: ChartStore.heat-lo;
+                    color: Theme.muted-fg;
+                    font-size: Metrics.text-xs;
+                    font-family: Metrics.font-mono;
+                }
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                }
+
+                Text {
+                    text: ChartStore.heat-hi;
+                    color: Theme.muted-fg;
+                    font-size: Metrics.text-xs;
+                    font-family: Metrics.font-mono;
+                }
+            }
+        }
+
+        for item in ChartStore.legend: HorizontalLayout {
+            spacing: 8px;
+            height: 18px;
+
+            VerticalLayout {
+                alignment: center;
+
+                Rectangle {
+                    width: item.line ? 12px : 10px;
+                    height: item.line ? 3px : 10px;
+                    border-radius: item.line ? 1px : 2px;
+                    background: ChartInk.ink(item.series, 0);
+                }
+            }
+
+            Text {
+                text: item.name;
+                color: Theme.foreground;
+                font-size: Metrics.text-sm;
+                vertical-alignment: center;
+                overflow: elide;
+                horizontal-stretch: 1;
+
+                TouchArea {
+                    changed has-hover => {
+                        if (self.has-hover) {
+                            Tip.request(item.name, self.absolute-position.x + self.width / 2,
+                                self.absolute-position.y + self.height);
+                        } else {
+                            Tip.dismiss();
+                        }
+                    }
+                }
+            }
+        }
+
+        // Figures about the chart: trend lines, the Pareto 80 % point, the spread.
+        if ChartStore.stats.length > 0: Rectangle {
+            height: 10px;
+        }
+
+        for st in ChartStore.stats: HorizontalLayout {
+            spacing: 8px;
+
+            if st.line: VerticalLayout {
+                alignment: start;
+                padding-top: 7px;
+
+                Rectangle {
+                    width: 12px;
+                    height: 3px;
+                    border-radius: 1px;
+                    background: ChartInk.ink(st.series, 0);
+                }
+            }
+
+            Text {
+                text: st.name;
+                color: Theme.foreground;
+                font-size: Metrics.text-sm;
+                wrap: word-wrap;
+                horizontal-stretch: 1;
+            }
+        }
+    }
+}

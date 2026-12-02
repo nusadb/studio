@@ -43,6 +43,27 @@ impl Controller {
         });
     }
 
+    /// A server was removed: forget its remembered password, unless another server on the
+    /// list still logs in with the same account.
+    pub(super) fn vault_removed(&self, removed: &ServerProfile) {
+        if !removed.remember {
+            return;
+        }
+        let account =
+            |p: &ServerProfile| keychain::account(&p.params.user, &p.params.host, p.params.port);
+        let gone = account(removed);
+        let shared = self
+            .store
+            .borrow()
+            .all()
+            .any(|p| p.remember && account(p) == gone);
+        if !shared {
+            std::thread::spawn(move || {
+                let _ = keychain::forget(&gone);
+            });
+        }
+    }
+
     /// At start-up: fill in the passwords of servers saved with "Remember password".
     pub(super) fn vault_load(&self, window: &AppWindow) {
         let wanted: Vec<(u32, String)> = self

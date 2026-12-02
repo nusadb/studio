@@ -97,7 +97,7 @@ impl Controller {
     }
 
     /// The object whose rows the Data screen holds.
-    fn data_node(&self) -> Option<Node> {
+    pub(super) fn data_node(&self) -> Option<Node> {
         self.data.borrow().as_ref().map(|d| Node::Object {
             server: d.server,
             database: d.database.clone(),

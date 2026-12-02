@@ -1,4 +1,4 @@
-import { ProfileCard, CorrRow, VectorColumn, GridColumn, GridRow, ChartPoint } from "models.slint";
+import { ProfileCard, CorrRow, VectorColumn, GridColumn, GridRow, ChartPoint, ChartBar, ChartLine, ChartNote, ChartKey, ChartSlice, ChartTick } from "models.slint";
 
 // State of the Profile tab on the Data screen, set by the controller.
 export global ProfileStore {
@@ -94,4 +94,105 @@ export global SelectionStore {
     in-out property <string> summary;
     callback query-block(int, int, int, int);
     callback data-block(int, int, int, int);
+}
+
+// State of the Chart tab under the editor, set by the controller.
+export global ChartStore {
+    in-out property <[string]> columns;
+    // The same with a "no column" choice first: "None", "Count rows", "From Open".
+    in-out property <[string]> columns-none;
+    in-out property <[string]> columns-count;
+    in-out property <[string]> columns-open;
+    // "bar" | "line" | "area" | "scatter" | "histogram" | "box" | "violin" | "density" |
+    // "heatmap" | "pie" | "treemap" | "funnel" | "pareto" | "candle" | "map"
+    in-out property <string> kind: "bar";
+    // Column picks; -1 for none.
+    in-out property <int> x: -1;
+    in-out property <int> y: -1;
+    in-out property <int> series: -1;
+    in-out property <int> y2: -1;
+    in-out property <int> size: -1;
+    in-out property <int> high: -1;
+    in-out property <int> low: -1;
+    in-out property <int> close: -1;
+    // "count" | "sum" | "avg" | "min" | "max"
+    in-out property <string> agg: "sum";
+    // "result" | "value" | "label"
+    in-out property <string> order: "result";
+    // "grouped" | "stacked" | "percent"
+    in-out property <string> mode: "grouped";
+    // "none" | "hour" | "day" | "week" | "month" | "quarter" | "year"
+    in-out property <string> bucket: "none";
+    in-out property <int> top: -1;
+    in-out property <int> bins: 0;
+    in-out property <bool> horizontal;
+    in-out property <bool> values;
+    in-out property <bool> refs;
+    in-out property <bool> trend;
+    in-out property <bool> cumulative;
+    in-out property <bool> curve;
+    // Map: points from latitude and longitude instead of regions.
+    in-out property <bool> map-points;
+    // Control labels for the kind; an empty label hides its control.
+    in-out property <string> x-label: "X";
+    in-out property <string> y-label: "Y";
+    in-out property <bool> y-optional: true;
+    in-out property <string> s-label: "Series";
+    in-out property <bool> has-size;
+    in-out property <bool> has-y2;
+    in-out property <bool> has-ohlc;
+    // The X column holds dates or timestamps.
+    in-out property <bool> x-time;
+    // What to draw.
+    in-out property <[ChartBar]> bars;
+    in-out property <[ChartPoint]> dots;
+    in-out property <[ChartSlice]> slices;
+    in-out property <[ChartLine]> lines;
+    in-out property <[ChartNote]> notes;
+    in-out property <[ChartKey]> legend;
+    in-out property <[ChartKey]> stats;
+    in-out property <[ChartTick]> x-ticks;
+    in-out property <[ChartTick]> y-ticks;
+    in-out property <[ChartTick]> y2-ticks;
+    in-out property <bool> x-grid;
+    in-out property <bool> y-grid: true;
+    in-out property <bool> axes: true;
+    in-out property <string> x-title;
+    in-out property <string> y-title;
+    in-out property <string> y2-title;
+    in-out property <string> note;
+    in-out property <string> credit;
+    in-out property <string> heat-title;
+    in-out property <string> heat-lo;
+    in-out property <string> heat-hi;
+    in-out property <length> left: 64px;
+    // Zoom along X: the window shown (fractions of the full range).
+    in-out property <bool> zoomable;
+    in-out property <bool> zoomed;
+    in-out property <float> view-from: 0;
+    in-out property <float> view-to: 1;
+    // "12–40 of 540", "2025-03-01 – 2025-06-30".
+    in-out property <string> view-label;
+    // The bar and dot under the pointer, highlighted.
+    in-out property <int> hover-bar: -1;
+    in-out property <int> hover-dot: -1;
+    // Line charts: the values under the pointer, marked with a crosshair.
+    in-out property <[ChartPoint]> marks;
+    in-out property <bool> drawn;
+    // The plot size the line commands were made for.
+    in-out property <float> vb-w: 800;
+    in-out property <float> vb-h: 400;
+    callback opened();
+    callback set(string, int, string);
+    callback copy-data();
+    callback copy-svg();
+    callback export-svg();
+    callback resized(float, float);
+    // The tooltip at a plot position (fractions; y from the bottom). Also sets hover-bar / -dot.
+    callback hit(float, float) -> string;
+    // Zoom by a factor around a plot fraction; pan by widths of the window; move its start.
+    callback zoom(float, float);
+    callback pan(float);
+    callback view-at(float);
+    callback reset-view();
 }

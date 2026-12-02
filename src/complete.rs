@@ -262,6 +262,21 @@ pub fn suggest(
                 }
             }
         }
+        // Snippets: a short trigger expands into a whole statement (Tab or Enter).
+        if needle.len() >= 2 {
+            for (trigger, detail, _) in SNIPPETS {
+                if trigger.starts_with(&needle) {
+                    out.push((
+                        2,
+                        Suggestion {
+                            label: (*trigger).to_owned(),
+                            kind: "snippet",
+                            detail: (*detail).to_owned(),
+                        },
+                    ));
+                }
+            }
+        }
         // Keywords complete only once something is typed, so they never bury names.
         if !needle.is_empty() {
             for k in KEYWORDS {
@@ -304,6 +319,64 @@ pub fn apply(text: &str, word: &Word, caret: usize, label: &str) -> (String, usi
     (out, word.start + label.len())
 }
 
+/// Statement templates: trigger, what it is, and the text with `|` where the caret goes.
+pub const SNIPPETS: [(&str, &str, &str); 14] = [
+    (
+        "sel",
+        "SELECT … FROM … LIMIT",
+        "SELECT *\nFROM |\nLIMIT 100;",
+    ),
+    ("selw", "SELECT … WHERE", "SELECT *\nFROM |\nWHERE ;"),
+    ("selc", "count rows", "SELECT count(*)\nFROM |;"),
+    (
+        "grp",
+        "GROUP BY with count",
+        "SELECT |, count(*)\nFROM \nGROUP BY 1\nORDER BY 2 DESC;",
+    ),
+    ("join", "JOIN … ON", "JOIN | ON "),
+    (
+        "cte",
+        "WITH … AS (…)",
+        "WITH x AS (\n    |\n)\nSELECT * FROM x;",
+    ),
+    (
+        "win",
+        "window function",
+        "row_number() OVER (PARTITION BY | ORDER BY )",
+    ),
+    (
+        "ins",
+        "INSERT INTO … VALUES",
+        "INSERT INTO | ()\nVALUES ();",
+    ),
+    (
+        "ups",
+        "INSERT … ON CONFLICT",
+        "INSERT INTO | (id, name)\nVALUES (1, 'x')\nON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name;",
+    ),
+    ("upd", "UPDATE … SET … WHERE", "UPDATE |\nSET \nWHERE ;"),
+    ("del", "DELETE … WHERE", "DELETE FROM |\nWHERE ;"),
+    (
+        "ct",
+        "CREATE TABLE",
+        "CREATE TABLE | (\n    id bigint PRIMARY KEY,\n    name text NOT NULL,\n    created_at timestamp DEFAULT now()\n);",
+    ),
+    ("idx", "CREATE INDEX", "CREATE INDEX ON | ();"),
+    (
+        "knn",
+        "nearest vectors",
+        "SELECT id, embedding <=> '[0, 0, 0]' AS distance\nFROM |\nORDER BY distance\nLIMIT 10;",
+    ),
+];
+
+/// The text a snippet trigger expands to, and where in it the caret goes (a byte offset).
+#[must_use]
+pub fn snippet(trigger: &str) -> Option<(String, usize)> {
+    let (_, _, body) = SNIPPETS.iter().find(|(t, _, _)| *t == trigger)?;
+    let at = body.find('|').unwrap_or(body.len());
+    Some((body.replacen('|', "", 1), at))
+}
+
 /// Line and column (in characters) of a byte offset — where the popup goes.
 #[must_use]
 pub fn line_col(text: &str, caret: usize) -> (usize, usize) {
@@ -320,6 +393,15 @@ pub fn line_col(text: &str, caret: usize) -> (usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snippets_expand_with_the_caret_in_place() {
+        let (text, at) = snippet("sel").unwrap();
+        assert_eq!(text, "SELECT *\nFROM \nLIMIT 100;");
+        assert_eq!(&text[..at], "SELECT *\nFROM ");
+        let (_, list) = suggest("se", 2, &Vocabulary::default(), 50);
+        assert!(list.iter().any(|s| s.kind == "snippet" && s.label == "sel"));
+    }
 
     fn vocab() -> Vocabulary {
         Vocabulary {

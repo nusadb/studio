@@ -34,6 +34,30 @@ struct SavedServer {
     /// The password is in the system keychain (never here).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     remember_password: bool,
+    /// Navigator folder.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    folder: String,
+    /// SSH tunnel: host, port, user and key file (never the password).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    ssh_host: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ssh_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    ssh_user: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    ssh_key: String,
+}
+
+impl SavedServer {
+    fn tunnel(&self) -> Option<crate::model::SshTunnel> {
+        (!self.ssh_host.is_empty()).then(|| crate::model::SshTunnel {
+            host: self.ssh_host.clone(),
+            port: self.ssh_port.unwrap_or(22),
+            user: self.ssh_user.clone(),
+            key_path: self.ssh_key.clone(),
+            password: String::new(),
+        })
+    }
 }
 
 /// Where the server list lives: `<config dir>/nusadb-studio/servers.json`.
@@ -78,6 +102,7 @@ impl ServerStore {
             params: crate::model::ConnectionParams::default(),
             metrics: String::new(),
             remember: false,
+            folder: String::new(),
         });
         store
     }
@@ -99,6 +124,7 @@ impl ServerStore {
         let mut store = Self::new();
         for server in saved {
             let last_used = server.last_used;
+            let tunnel = server.tunnel();
             let id = store.insert(ValidServer {
                 name: server.name,
                 environment: Environment::from_tag(&server.environment),
@@ -108,11 +134,13 @@ impl ServerStore {
                     user: server.user,
                     database: server.database,
                     password: String::new(),
+                    ssh: tunnel,
                     tls: server.tls,
                     ca_path: server.ca_path,
                 },
                 metrics: server.metrics,
                 remember: server.remember_password,
+                folder: server.folder,
             });
             if let Some(profile) = store.servers.iter_mut().find(|p| p.id == id) {
                 profile.last_used = last_used;
@@ -142,6 +170,26 @@ impl ServerStore {
                 last_used: p.last_used,
                 metrics: p.metrics.clone(),
                 remember_password: p.remember,
+                folder: p.folder.clone(),
+                ssh_host: p
+                    .params
+                    .ssh
+                    .as_ref()
+                    .map(|t| t.host.clone())
+                    .unwrap_or_default(),
+                ssh_port: p.params.ssh.as_ref().map(|t| t.port),
+                ssh_user: p
+                    .params
+                    .ssh
+                    .as_ref()
+                    .map(|t| t.user.clone())
+                    .unwrap_or_default(),
+                ssh_key: p
+                    .params
+                    .ssh
+                    .as_ref()
+                    .map(|t| t.key_path.clone())
+                    .unwrap_or_default(),
             })
             .collect();
         if let Some(dir) = path.parent() {
@@ -153,6 +201,94 @@ impl ServerStore {
         let tmp = path.with_extension("json.tmp");
         std::fs::write(&tmp, json)?;
         std::fs::rename(&tmp, path)
+    }
+
+    /// The list as JSON for another computer: no passwords, no "last used".
+    ///
+    /// # Errors
+    ///
+    /// Never in practice; JSON encoding of these fields cannot fail.
+    pub fn export_json(&self) -> serde_json::Result<String> {
+        let saved: Vec<SavedServer> = self
+            .servers
+            .iter()
+            .map(|p| SavedServer {
+                name: p.name.clone(),
+                environment: p.environment.as_tag().to_owned(),
+                host: p.params.host.clone(),
+                port: p.params.port,
+                user: p.params.user.clone(),
+                database: p.params.database.clone(),
+                tls: p.params.tls,
+                ca_path: p.params.ca_path.clone(),
+                last_used: None,
+                metrics: p.metrics.clone(),
+                remember_password: false,
+                folder: p.folder.clone(),
+                ssh_host: p
+                    .params
+                    .ssh
+                    .as_ref()
+                    .map(|t| t.host.clone())
+                    .unwrap_or_default(),
+                ssh_port: p.params.ssh.as_ref().map(|t| t.port),
+                ssh_user: p
+                    .params
+                    .ssh
+                    .as_ref()
+                    .map(|t| t.user.clone())
+                    .unwrap_or_default(),
+                ssh_key: p
+                    .params
+                    .ssh
+                    .as_ref()
+                    .map(|t| t.key_path.clone())
+                    .unwrap_or_default(),
+            })
+            .collect();
+        serde_json::to_string_pretty(&saved)
+    }
+
+    /// Add the servers of an exported list; one with the same name, host, port and user as a
+    /// server already here is skipped. Returns how many were added.
+    ///
+    /// # Errors
+    ///
+    /// Returns the parse error when `text` is not such a list.
+    pub fn import_json(&mut self, text: &str) -> serde_json::Result<usize> {
+        let saved: Vec<SavedServer> = serde_json::from_str(text)?;
+        let mut added = 0;
+        for server in saved {
+            let dup = self.servers.iter().any(|p| {
+                p.name == server.name
+                    && p.params.host == server.host
+                    && p.params.port == server.port
+                    && p.params.user == server.user
+            });
+            if dup {
+                continue;
+            }
+            let tunnel = server.tunnel();
+            self.insert(ValidServer {
+                name: server.name,
+                environment: Environment::from_tag(&server.environment),
+                params: ConnectionParams {
+                    host: server.host,
+                    port: server.port,
+                    user: server.user,
+                    database: server.database,
+                    password: String::new(),
+                    ssh: tunnel,
+                    tls: server.tls,
+                    ca_path: server.ca_path,
+                },
+                metrics: server.metrics,
+                remember: false,
+                folder: server.folder,
+            });
+            added += 1;
+        }
+        Ok(added)
     }
 
     /// Every server, ignoring the filter.

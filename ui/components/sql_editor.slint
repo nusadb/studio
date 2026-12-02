@@ -1,4 +1,4 @@
-import { Theme, Metrics } from "../theme.slint";
+import { Theme, Metrics, Prefs, EditorWrap, PaletteStore, DragText } from "../theme.slint";
 import { SqlLayer, CompletionRow } from "../models.slint";
 import { Icon } from "icon.slint";
 import { Keys } from "../keys.slint";
@@ -35,6 +35,17 @@ export component SqlEditor inherits Rectangle {
     callback run-current();
     // Where the caret and the other end of the selection are, in bytes.
     out property <int> cursor: input.cursor-position-byte-offset;
+    // One character of the monospaced face is 0.6 em wide (JetBrains Mono).
+    property <length> advance: Metrics.text-code * 0.6;
+    property <int> wrap-cols: Prefs.word-wrap ? max(20, floor((flick.width - 2 * root.pad - 4px) / root.advance)) : 0;
+    property <length> wrap-width: root.wrap-cols * root.advance + 1px;
+    changed wrap-cols => {
+        EditorWrap.cols = self.wrap-cols;
+        EditorWrap.cols-changed();
+    }
+    init => {
+        EditorWrap.cols = self.wrap-cols;
+    }
     // The caret moved (typing, arrows, a click): the owner keeps it in view.
     callback caret-moved(int);
     changed cursor => {
@@ -112,6 +123,11 @@ export component SqlEditor inherits Rectangle {
         focus-on-tab-navigation: false;
 
         capture-key-pressed(event) => {
+            // Ctrl+K opens the command palette.
+            if ((event.modifiers.control || event.modifiers.meta) && !event.modifiers.shift && (event.text == "k" || event.text == "K")) {
+                PaletteStore.open = true;
+                return accept;
+            }
             if (root.popup) {
                 if (event.text == Key.DownArrow) {
                     root.completion-index = Math.mod(root.completion-index + 1, root.completions.length);
@@ -186,8 +202,9 @@ export component SqlEditor inherits Rectangle {
         HorizontalLayout {
             // ── Line-number gutter ───────────────────────────────────────────────
             gutter := Rectangle {
-                min-width: 44px;
-                max-width: 44px;
+                visible: Prefs.line-numbers;
+                min-width: Prefs.line-numbers ? 44px : 0px;
+                max-width: Prefs.line-numbers ? 44px : 0px;
                 background: Theme.card;
                 clip: true;
 
@@ -214,7 +231,7 @@ export component SqlEditor inherits Rectangle {
             }
 
             flick := Flickable {
-                viewport-width: max(self.width, input.preferred-width + 2 * root.pad + 24px);
+                viewport-width: Prefs.word-wrap ? self.width : max(self.width, input.preferred-width + 2 * root.pad + 24px);
                 viewport-height: max(self.height, input.preferred-height + 2 * root.pad);
 
                 // Clicking empty space below or beside the code still lands in the editor.
@@ -233,6 +250,7 @@ export component SqlEditor inherits Rectangle {
                     width: self.preferred-width;
                     height: self.preferred-height;
                     text: layer.text;
+                    // Rust breaks the layers where the editor wraps.
                     wrap: no-wrap;
                     vertical-alignment: top;
                     color: layer.kind == "keyword" ? Theme.sql-keyword
@@ -250,11 +268,11 @@ export component SqlEditor inherits Rectangle {
                 input := TextInput {
                     x: root.pad;
                     y: root.pad;
-                    width: max(flick.viewport-width - 2 * root.pad, self.preferred-width);
+                    width: Prefs.word-wrap ? root.wrap-width : max(flick.viewport-width - 2 * root.pad, self.preferred-width);
                     height: max(flick.viewport-height - 2 * root.pad, self.preferred-height);
                     text <=> root.text;
                     single-line: false;
-                    wrap: no-wrap;
+                    wrap: Prefs.word-wrap ? char-wrap : no-wrap;
                     font-size: Metrics.text-code;
                     font-family: Metrics.font-mono;
                     color: @linear-gradient(90deg, Theme.foreground 0%, transparent 0%, transparent 100%);
@@ -263,6 +281,25 @@ export component SqlEditor inherits Rectangle {
                     text-cursor-width: 2px;
                     edited => {
                         root.edited(self.text, self.cursor-position-byte-offset);
+                    }
+                }
+
+                // A table or column dragged from the navigator lands where it is dropped.
+                DropArea {
+                    x: 0;
+                    y: 0;
+                    width: flick.viewport-width;
+                    height: flick.viewport-height;
+                    can-drop(event) => {
+                        return DragText.text(event.data) != "" ? DragAction.copy : DragAction.none;
+                    }
+                    dropped(event) => {
+                        DragText.dropped(
+                            DragText.text(event.data),
+                            max(0, floor((event.position.y - root.pad) / cell.preferred-height)),
+                            max(0, round((event.position.x - root.pad) / cell.preferred-width)));
+                        input.focus();
+                        return DragAction.copy;
                     }
                 }
 
@@ -276,7 +313,7 @@ export component SqlEditor inherits Rectangle {
                 }
 
                 if root.popup: Rectangle {
-                    x: root.pad + root.completion-col * cell.preferred-width - 26px;
+                    x: max(2px, root.pad + root.completion-col * cell.preferred-width - 26px);
                     y: root.pad + (root.completion-line + 1) * cell.preferred-height + 2px;
                     width: 300px;
                     height: min(8, root.completions.length) * 24px + 8px;
@@ -313,7 +350,7 @@ export component SqlEditor inherits Rectangle {
                                 horizontal-stretch: 0;
 
                                 if item.kind != "keyword": Icon {
-                                    name: item.kind == "column" ? "columns" : item.kind;
+                                    name: item.kind == "column" ? "columns" : item.kind == "snippet" ? "code" : item.kind;
                                     tint: item.kind == "table" ? Theme.ent-table
                                         : item.kind == "view" ? Theme.ent-view
                                         : Theme.info;

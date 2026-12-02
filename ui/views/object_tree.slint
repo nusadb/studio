@@ -1,7 +1,8 @@
 import { ScrollView } from "std-widgets.slint";
-import { Theme, Metrics } from "../theme.slint";
+import { Theme, Metrics, PaletteStore, DragText } from "../theme.slint";
 import { TreeRow } from "../models.slint";
 import { Icon } from "../components/icon.slint";
+import { Keys } from "../keys.slint";
 import { AppButton } from "../components/app_button.slint";
 
 // One line of the tree. Indentation, the disclosure arrow, the type icon, and the trailing
@@ -21,7 +22,29 @@ component TreeItem inherits Rectangle {
         : root.node.kind == "table" ? Theme.ent-table
         : root.node.kind == "view" || root.node.kind == "matview" ? Theme.ent-view
         : root.node.kind == "error" ? Theme.destructive
+        : root.node.kind == "folder" ? Theme.ent-folder
+        : root.node.kind == "key" ? Theme.ent-key
+        : root.node.kind == "role" ? Theme.ent-schema
+        : root.node.kind == "index" || root.node.kind == "link" ? Theme.ent-index
+        : root.node.kind == "sequence" ? Theme.ent-sequence
+        : root.node.kind == "function" || root.node.kind == "bolt" ? Theme.ent-function
+        : root.node.kind == "col-number" ? Theme.col-number
+        : root.node.kind == "col-text" ? Theme.col-text
+        : root.node.kind == "col-time" ? Theme.col-time
+        : root.node.kind == "col-bool" || root.node.kind == "col-json" || root.node.kind == "col-vector"
+            || root.node.kind == "col-uuid" || root.node.kind == "col-binary" || root.node.kind == "col-array" ? Theme.col-other
         : Theme.ent-group;
+
+    // Columns show their type as a short glyph (123, Az …).
+    property <string> glyph: root.node.kind == "col-number" ? "123"
+        : root.node.kind == "col-text" ? "Az"
+        : root.node.kind == "col-bool" ? "T/F"
+        : root.node.kind == "col-json" ? "{}"
+        : root.node.kind == "col-vector" ? "[v]"
+        : root.node.kind == "col-array" ? "[ ]"
+        : root.node.kind == "col-uuid" ? "ID"
+        : root.node.kind == "col-binary" ? "0x"
+        : "";
 
     property <color> status-tone: root.node.status == "connected" ? Theme.success
         : root.node.status == "connecting" ? Theme.warning
@@ -29,7 +52,7 @@ component TreeItem inherits Rectangle {
         : Theme.gutter-fg;
 
     // An error row selects its server, whose inspector shows the full message.
-    property <bool> interactive: root.node.kind != "hint";
+    property <bool> interactive: root.node.kind != "hint" && root.node.kind != "fact";
 
     height: Metrics.tree-row-h;
     opacity: root.node.dimmed ? 0.6 : 1.0;
@@ -40,18 +63,27 @@ component TreeItem inherits Rectangle {
     // The whole-row target goes first so the disclosure arrow, declared after it, sits on top
     // and gets its own clicks. (Declared the other way round, the row swallowed every click
     // and the arrow could never open a node.)
-    row-touch := TouchArea {
+    // Dragging a row onto the SQL editor writes its name there.
+    DragArea {
+        width: 100%;
+        height: 100%;
+        data: DragText.make(root.node.id);
+        allow-copy: true;
         enabled: root.interactive;
-        pointer-event(e) => {
-            if (e.button == PointerEventButton.right && e.kind == PointerEventKind.down) {
-                root.context(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+
+            row-touch := TouchArea {
+            enabled: root.interactive;
+            pointer-event(e) => {
+                if (e.button == PointerEventButton.right && e.kind == PointerEventKind.down) {
+                    root.context(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                }
             }
-        }
-        clicked => {
-            root.activated();
-        }
-        double-clicked => {
-            root.opened();
+            clicked => {
+                root.activated();
+            }
+            double-clicked => {
+                root.opened();
+            }
         }
     }
 
@@ -91,10 +123,23 @@ component TreeItem inherits Rectangle {
                 width: 13px;
                 height: 13px;
 
-                Icon {
-                    name: root.node.kind;
+                if root.glyph == "": Icon {
+                    name: root.node.kind == "col-time" ? "clock" : root.node.kind;
                     tint: root.tint;
                     size: 13px;
+                }
+
+                if root.glyph != "": Text {
+                    x: (parent.width - self.width) / 2;
+                    width: 18px;
+                    height: parent.height;
+                    text: root.glyph;
+                    color: root.tint;
+                    font-size: 8px;
+                    font-weight: 700;
+                    font-family: Metrics.font-mono;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
                 }
 
                 // Connection state rides on the server icon as a small dot, rather than as a
@@ -145,6 +190,7 @@ component TreeItem inherits Rectangle {
 export component ObjectTree inherits Rectangle {
     in property <[TreeRow]> rows;
     in property <string> selected-id;
+    in property <int> selected-index: -1;
     in-out property <string> filter;
     callback select(string);
     // Arrow keys and Enter while the tree has focus: "up" | "down" | "left" | "right" | "enter".
@@ -322,6 +368,26 @@ export component ObjectTree inherits Rectangle {
                 if (event.text == Key.LeftArrow) { root.key("left"); return accept; }
                 if (event.text == Key.RightArrow) { root.key("right"); return accept; }
                 if (event.text == Key.Return) { root.key("enter"); return accept; }
+                // The menu key or Shift+F10 opens the right-click menu of the selected row.
+                if ((event.text == Key.Menu || (event.modifiers.shift && event.text == Key.F10)) && root.selected-index >= 0) {
+                    root.context(
+                        root.selected-id,
+                        list.absolute-position.x + 48px,
+                        list.absolute-position.y + list.viewport-y + (root.selected-index + 1) * Metrics.tree-row-h + 2px);
+                    return accept;
+                }
+                if ((event.modifiers.control || event.modifiers.meta) && (event.text == "k" || event.text == "K")) {
+                    PaletteStore.open = true;
+                    return accept;
+                }
+                if (event.text == Key.F2) { root.key("rename"); return accept; }
+                if (event.text == Key.F4) { root.key("edit"); return accept; }
+                if (event.text == Key.F5) { root.key("refresh"); return accept; }
+                if (event.text == Key.Delete) { root.key("delete"); return accept; }
+                if (Keys.primary(event.modifiers.control, event.modifiers.meta) && Keys.is(event.text, "c")) {
+                    root.key("copy");
+                    return accept;
+                }
                 reject
             }
 

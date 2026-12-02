@@ -240,7 +240,7 @@ impl Controller {
             ),
             tile(
                 "STATEMENTS",
-                rates.map_or("–".to_owned(), |r| metrics::per_second(r.queries)),
+                rates.map_or("n/a".to_owned(), |r| metrics::per_second(r.queries)),
                 "/s",
                 format!("{} since start", whole(snap.queries_total)),
                 &m.queries,
@@ -248,7 +248,7 @@ impl Controller {
             ),
             tile(
                 "ERRORS",
-                rates.map_or("–".to_owned(), |r| metrics::per_second(r.errors)),
+                rates.map_or("n/a".to_owned(), |r| metrics::per_second(r.errors)),
                 "/s",
                 error_share.map_or_else(
                     || format!("{} since start", whole(snap.query_errors_total)),
@@ -259,7 +259,7 @@ impl Controller {
             ),
             tile(
                 "NEW CONNECTIONS",
-                rates.map_or("–".to_owned(), |r| metrics::per_second(r.connections)),
+                rates.map_or("n/a".to_owned(), |r| metrics::per_second(r.connections)),
                 "/s",
                 "connections opened".to_owned(),
                 &m.connections,

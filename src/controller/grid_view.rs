@@ -19,7 +19,7 @@ use crate::edits::{self, EditSet};
 use crate::model::Environment;
 use crate::result_source;
 use crate::tree::{Load, Node};
-use crate::ui::{GridColumn, GridRow};
+use crate::ui::{GridCell, GridColumn, GridRow};
 
 /// Narrowest a dragged column gets, and the widest a fitted one does.
 const MIN_COLUMN: f32 = 48.0;
@@ -66,7 +66,10 @@ impl Controller {
             .unwrap_or_default()
     }
 
-    fn grid_models(window: &AppWindow, which: Which) -> (ModelRc<GridColumn>, ModelRc<GridRow>) {
+    pub(super) fn grid_models(
+        window: &AppWindow,
+        which: Which,
+    ) -> (ModelRc<GridColumn>, ModelRc<GridRow>) {
         match which {
             Which::Query => (window.get_grid_columns(), window.get_grid_rows()),
             Which::Data => (window.get_data_columns(), window.get_data_rows()),
@@ -306,48 +309,31 @@ impl Controller {
         let pending = edit.as_ref().map_or(0, |e| e.edits.count());
         window.set_results_pending(i32::try_from(pending).unwrap_or(i32::MAX));
         let rows = window.get_grid_rows();
-        let result = self.query_result.borrow();
-        let Some(result) = result.as_ref() else {
+        let Some(model) = rows
+            .as_any()
+            .downcast_ref::<super::rows_model::ResultRows>()
+        else {
             return;
         };
-        let shown = sorted(result, self.query_sort.get());
-        for r in 0..rows.row_count() {
-            let Some(row) = rows.row_data(r) else {
-                continue;
-            };
-            for c in 0..row.cells.row_count() {
-                let Some(mut cell) = row.cells.row_data(c) else {
-                    continue;
+        let mut overlay = HashMap::new();
+        if let Some(edit) = edit.as_ref() {
+            for (&(r, c), value) in &edit.edits.updates {
+                let (raw, null) = match value {
+                    edits::Value::Text(t) => (t.clone(), false),
+                    _ => (String::new(), true),
                 };
-                let staged = edit.as_ref().and_then(|e| e.edits.updates.get(&(r, c)));
-                let (raw, null, state): (String, bool, &str) = match staged {
-                    Some(edits::Value::Text(t)) => (t.clone(), false, "edited"),
-                    Some(_) => (String::new(), true, "edited"),
-                    None => {
-                        let v = shown
-                            .rows
-                            .get(r)
-                            .and_then(|row| row.get(c))
-                            .cloned()
-                            .flatten();
-                        (v.clone().unwrap_or_default(), v.is_none(), "")
+                overlay.insert(
+                    (r, c),
+                    GridCell {
+                        text: raw.replace(['\n', '\r'], " ").into(),
+                        null,
+                        state: "edited".into(),
+                        long: raw.contains('\n'),
                     },
-                };
-                let long = raw.contains('\n');
-                let text = raw.replace(['\n', '\r'], " ");
-                if cell.text.as_str() != text
-                    || cell.null != null
-                    || cell.state.as_str() != state
-                    || cell.long != long
-                {
-                    cell.text = text.into();
-                    cell.null = null;
-                    cell.state = state.into();
-                    cell.long = long;
-                    row.cells.set_row_data(c, cell);
-                }
+                );
             }
         }
+        model.set_overlay(overlay);
     }
 
     /// Stage `value` for a cell of the result.
@@ -661,7 +647,7 @@ impl Controller {
 
     /// Names, types and values (staged edits included) of a block.
     #[allow(clippy::type_complexity)]
-    fn block(
+    pub(super) fn block(
         &self,
         window: &AppWindow,
         which: Which,
@@ -832,6 +818,8 @@ impl Controller {
                     }
                 });
             },
+            "record" => self.record_open(window, which, r1),
+            "follow-fk" if which == Which::Data => self.follow_fk(window, r1, c1),
             "filter" if which == Which::Data => {
                 let Some((column, _, value, _, _)) = self.data_value(r1, c1) else {
                     return;

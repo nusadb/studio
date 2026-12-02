@@ -1,4 +1,5 @@
-import { Theme, Metrics } from "../theme.slint";
+import { Theme, Metrics, PaletteStore } from "../theme.slint";
+import { Keys } from "../keys.slint";
 import { Icon } from "../components/icon.slint";
 import { AppButton } from "../components/app_button.slint";
 import { StatusDot } from "../components/status_dot.slint";
@@ -136,6 +137,64 @@ export component TopBar inherits Rectangle {
                     mouse-cursor: MouseCursor.pointer;
                     clicked => {
                         root.open-connections();
+                    }
+                }
+            }
+        }
+
+        Rectangle { }
+
+        // ── Command palette ──────────────────────────────────────────────────
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+
+            find := Rectangle {
+                width: 260px;
+                height: 26px;
+                border-radius: Metrics.radius;
+                border-width: 1px;
+                border-color: Theme.border;
+                background: find-touch.has-hover ? Theme.muted : Theme.input-bg;
+
+                HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 8px;
+                    spacing: 6px;
+
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+
+                        Icon {
+                            name: "search";
+                            tint: Theme.muted-fg;
+                            size: 12px;
+                        }
+                    }
+
+                    Text {
+                        text: "Search actions, tables, settings";
+                        color: Theme.muted-fg;
+                        font-size: Metrics.text-sm;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+
+                    Text {
+                        text: Keys.mac ? "⌘K" : "Ctrl+K";
+                        color: Theme.gutter-fg;
+                        font-size: Metrics.text-xs;
+                        font-family: Metrics.font-mono;
+                        vertical-alignment: center;
+                        horizontal-stretch: 0;
+                    }
+                }
+
+                find-touch := TouchArea {
+                    mouse-cursor: MouseCursor.pointer;
+                    clicked => {
+                        PaletteStore.open = true;
                     }
                 }
             }

@@ -194,9 +194,16 @@ const SPACED_BEFORE_PAREN: &[&str] = &[
     "HAVING",
 ];
 
-/// Format `sql`. Text that does not tokenize cleanly still comes back with every token kept.
+/// Format `sql` with keywords in the case Settings asks for.
 #[must_use]
 pub fn format(sql: &str) -> String {
+    format_case(sql, crate::prefs::upper_keywords())
+}
+
+/// Format `sql`, keywords upper case when `upper`, else lower case. Text that does not
+/// tokenize cleanly still comes back with every token kept.
+#[must_use]
+pub fn format_case(sql: &str, upper_keywords: bool) -> String {
     let toks = lex(sql);
     let mut out = String::new();
     let mut depth: i32 = 0;
@@ -277,8 +284,10 @@ pub fn format(sql: &str) -> String {
                 if upper == "DO" {
                     clause = "DO".into();
                 }
-                if keyword {
+                if keyword && upper_keywords {
                     out.push_str(&upper);
+                } else if keyword {
+                    out.push_str(&upper.to_lowercase());
                 } else {
                     out.push_str(w);
                 }
@@ -362,6 +371,17 @@ pub fn format(sql: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keywords_follow_the_chosen_case_and_names_keep_theirs() {
+        let sql = "select Name from Orders where id = 1";
+        assert!(format_case(sql, true).contains("SELECT Name\nFROM Orders"));
+        let lower = format_case("SELECT Name FROM Orders WHERE id = 1", false);
+        assert!(
+            lower.contains("select Name\nfrom Orders\nwhere id = 1"),
+            "{lower}"
+        );
+    }
 
     /// Tokens other than whitespace, keywords compared without case.
     fn shape(sql: &str) -> Vec<Tok> {

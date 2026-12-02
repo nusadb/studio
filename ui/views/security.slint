@@ -8,9 +8,9 @@ import { CellInput, Heading } from "designer.slint";
 
 // Widths of the privilege matrix, shared by its header and its rows.
 global Matrix {
-    out property <length> relation: 170px;
-    out property <length> cell: 70px;
-    out property <length> row-toggle: 60px;
+    out property <length> relation: 158px;
+    out property <length> cell: 62px;
+    out property <length> row-toggle: 58px;
     out property <length> total: 12px + relation + 7 * cell + row-toggle + 12px;
 }
 
@@ -1106,7 +1106,7 @@ export component SecurityView inherits Rectangle {
 
                 Text {
                     text: root.rls-editable ? "Select a table to see and edit its policies."
-                        : "Row-level security is kept in superuser-only catalogs: connect as a superuser to see or change it.";
+                        : "Row-level security is kept in catalogs only a superuser can read: connect as a superuser to see or change it.";
                     color: Theme.muted-fg;
                     font-size: Metrics.text-sm;
                     horizontal-alignment: center;

@@ -87,8 +87,14 @@ impl<W: Write> Writer<W> {
     ) -> io::Result<Self> {
         match format {
             Format::Csv => {
-                let header: Vec<String> = columns.iter().map(|c| csv_field(c)).collect();
-                write!(out, "{}\r\n", header.join(","))?;
+                if crate::prefs::csv_header() {
+                    let header: Vec<String> = columns.iter().map(|c| csv_field(c)).collect();
+                    write!(
+                        out,
+                        "{}\r\n",
+                        header.join(&crate::prefs::csv_separator().to_string())
+                    )?;
+                }
             },
             Format::Json => out.write_all(b"[")?,
             Format::Sql => {
@@ -153,7 +159,11 @@ impl<W: Write> Writer<W> {
                         Some(text) => csv_field(text),
                     })
                     .collect();
-                write!(self.out, "{}\r\n", fields.join(","))?;
+                write!(
+                    self.out,
+                    "{}\r\n",
+                    fields.join(&crate::prefs::csv_separator().to_string())
+                )?;
             },
             Format::Jsonl => {
                 let mut object = serde_json::Map::new();
@@ -314,7 +324,12 @@ fn xlsx(
 
 /// One CSV field, quoted only when it has to be.
 fn csv_field(text: &str) -> String {
-    if text.contains([',', '"', '\n', '\r']) || text.starts_with(' ') || text.ends_with(' ') {
+    let sep = crate::prefs::csv_separator();
+    if text.contains([',', ';', '\t', '"', '\n', '\r'])
+        || text.contains(sep)
+        || text.starts_with(' ')
+        || text.ends_with(' ')
+    {
         format!("\"{}\"", text.replace('"', "\"\""))
     } else {
         text.to_owned()

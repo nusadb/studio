@@ -31,7 +31,7 @@ component Chip inherits Rectangle {
     }
 }
 
-// Load a CSV / TSV / JSON file into a table: how the file is read, which of its columns go
+// Load a CSV / TSV / JSON file or a spreadsheet sheet into a table: how the file is read, which of its columns go
 // where, the first rows as they will be loaded, then one COPY.
 export component ImportDialog inherits Rectangle {
     in property <string> table;
@@ -39,6 +39,10 @@ export component ImportDialog inherits Rectangle {
     in property <string> summary;
     in property <bool> json;
     in property <string> delimiter;
+    // A workbook's sheets; empty for a text file.
+    in property <[string]> sheets;
+    in property <string> sheet;
+    callback set-sheet(string);
     in property <bool> header;
     in property <bool> empty-null;
     in property <[ImportColumn]> columns;
@@ -97,13 +101,30 @@ export component ImportDialog inherits Rectangle {
                 alignment: start;
 
                 Text {
-                    text: "DELIMITER";
+                    text: root.sheets.length > 0 ? "SHEET" : "DELIMITER";
                     color: Theme.muted-fg;
                     font-size: Metrics.text-xs;
                     font-weight: 600;
                     vertical-alignment: center;
                     horizontal-stretch: 0;
                 }
+
+                for d in root.sheets: VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+
+                    Chip {
+                        label: d;
+                        on: root.sheet == d;
+                        picked => {
+                            root.set-sheet(d);
+                        }
+                    }
+                }
+
+                if root.sheets.length == 0: HorizontalLayout {
+                    spacing: Metrics.s2;
+                    horizontal-stretch: 0;
 
                 for d in [",", ";", "tab", "|"]: VerticalLayout {
                     alignment: center;
@@ -116,6 +137,7 @@ export component ImportDialog inherits Rectangle {
                             root.set-delimiter(d);
                         }
                     }
+                }
                 }
 
                 Rectangle { width: Metrics.s3; horizontal-stretch: 0; }

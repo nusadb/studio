@@ -80,6 +80,18 @@ impl ConnectionStatus {
     }
 }
 
+/// An SSH hop in front of a server: Studio connects through `ssh -L` on this host.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SshTunnel {
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    /// A private key file; empty to use the SSH agent or the default keys.
+    pub key_path: String,
+    /// The SSH password, for this session only; empty to log in with a key.
+    pub password: String,
+}
+
 /// Everything needed to reach one server.
 ///
 /// Shared by a saved profile and by an unsaved draft being tested, so the connection probe
@@ -104,6 +116,8 @@ pub struct ConnectionParams {
     /// store built from this file. There is deliberately no "trust anything" fallback — a TLS
     /// switch that quietly accepts any certificate is worse than no switch at all.
     pub ca_path: String,
+    /// Reach the server through this SSH host.
+    pub ssh: Option<SshTunnel>,
 }
 
 impl ConnectionParams {
@@ -116,7 +130,13 @@ impl ConnectionParams {
     /// `user · database`, the secondary line on a server card.
     #[must_use]
     pub fn detail(&self) -> String {
-        format!("{} · {}", self.user, self.database)
+        match &self.ssh {
+            Some(t) => format!(
+                "{} · {} · via SSH {}@{}",
+                self.user, self.database, t.user, t.host
+            ),
+            None => format!("{} · {}", self.user, self.database),
+        }
     }
 }
 
@@ -130,6 +150,7 @@ impl Default for ConnectionParams {
             password: String::new(),
             tls: false,
             ca_path: String::new(),
+            ssh: None,
         }
     }
 }
@@ -151,6 +172,8 @@ pub struct ValidServer {
     pub metrics: String,
     /// Keep the password in the system keychain.
     pub remember: bool,
+    /// The navigator folder the server sits in; empty for none.
+    pub folder: String,
 }
 
 /// A server the user saved, as held by the store.
@@ -172,6 +195,8 @@ pub struct ServerProfile {
     pub metrics: String,
     /// The password is remembered in the system keychain.
     pub remember: bool,
+    /// The navigator folder the server sits in; empty for none.
+    pub folder: String,
 }
 
 impl ServerProfile {
@@ -187,6 +212,7 @@ impl ServerProfile {
             last_used: None,
             metrics: valid.metrics,
             remember: valid.remember,
+            folder: valid.folder,
         }
     }
 }
@@ -208,6 +234,10 @@ pub enum ValidationError {
     TlsWithoutCa,
     /// The metrics address was not `host:port` or an `http://` URL.
     MetricsInvalid,
+    /// An SSH tunnel without a host or user.
+    SshIncomplete,
+    /// The SSH port was not a number in `1..=65535`.
+    SshPortInvalid,
 }
 
 impl fmt::Display for ValidationError {
@@ -219,6 +249,8 @@ impl fmt::Display for ValidationError {
             Self::UserEmpty => "User cannot be empty.",
             Self::DatabaseEmpty => "Database cannot be empty.",
             Self::TlsWithoutCa => "TLS needs a CA certificate file to verify the server.",
+            Self::SshIncomplete => "An SSH tunnel needs the SSH host and user.",
+            Self::SshPortInvalid => "SSH port must be a number between 1 and 65535.",
             Self::MetricsInvalid => {
                 "Metrics address must be host:port or an http:// URL (the --metrics-listen address)."
             },
@@ -257,6 +289,16 @@ pub struct ServerDraft {
     pub metrics: String,
     /// Remember the password in the system keychain.
     pub remember: bool,
+    /// Navigator folder, as typed.
+    pub folder: String,
+    /// Connect through an SSH tunnel.
+    pub ssh_on: bool,
+    pub ssh_host: String,
+    /// As typed.
+    pub ssh_port: String,
+    pub ssh_user: String,
+    pub ssh_key: String,
+    pub ssh_password: String,
 }
 
 impl Default for ServerDraft {
@@ -275,6 +317,13 @@ impl Default for ServerDraft {
             environment: Environment::default(),
             metrics: String::new(),
             remember: false,
+            folder: String::new(),
+            ssh_on: false,
+            ssh_host: String::new(),
+            ssh_port: "22".to_owned(),
+            ssh_user: String::new(),
+            ssh_key: String::new(),
+            ssh_password: String::new(),
         }
     }
 }
@@ -295,6 +344,37 @@ impl ServerDraft {
             environment: profile.environment,
             metrics: profile.metrics.clone(),
             remember: profile.remember,
+            folder: profile.folder.clone(),
+            ssh_on: profile.params.ssh.is_some(),
+            ssh_host: profile
+                .params
+                .ssh
+                .as_ref()
+                .map(|t| t.host.clone())
+                .unwrap_or_default(),
+            ssh_port: profile
+                .params
+                .ssh
+                .as_ref()
+                .map_or_else(|| "22".to_owned(), |t| t.port.to_string()),
+            ssh_user: profile
+                .params
+                .ssh
+                .as_ref()
+                .map(|t| t.user.clone())
+                .unwrap_or_default(),
+            ssh_key: profile
+                .params
+                .ssh
+                .as_ref()
+                .map(|t| t.key_path.clone())
+                .unwrap_or_default(),
+            ssh_password: profile
+                .params
+                .ssh
+                .as_ref()
+                .map(|t| t.password.clone())
+                .unwrap_or_default(),
         }
     }
 
@@ -339,12 +419,34 @@ impl ServerDraft {
 
         let metrics = crate::metrics::normalize_url(&self.metrics)
             .map_err(|()| ValidationError::MetricsInvalid)?;
+        let ssh = if self.ssh_on {
+            if self.ssh_host.trim().is_empty() || self.ssh_user.trim().is_empty() {
+                return Err(ValidationError::SshIncomplete);
+            }
+            let port: u16 = self
+                .ssh_port
+                .trim()
+                .parse()
+                .ok()
+                .filter(|p| *p > 0)
+                .ok_or(ValidationError::SshPortInvalid)?;
+            Some(SshTunnel {
+                host: self.ssh_host.trim().to_owned(),
+                port,
+                user: self.ssh_user.trim().to_owned(),
+                key_path: self.ssh_key.trim().to_owned(),
+                password: self.ssh_password.clone(),
+            })
+        } else {
+            None
+        };
 
         Ok(ValidServer {
             name: name.to_owned(),
             environment: self.environment,
             metrics,
             remember: self.remember,
+            folder: self.folder.trim().to_owned(),
             params: ConnectionParams {
                 host: host.to_owned(),
                 port,
@@ -353,6 +455,7 @@ impl ServerDraft {
                 password: self.password.clone(),
                 tls: self.tls,
                 ca_path: ca_path.to_owned(),
+                ssh,
             },
         })
     }

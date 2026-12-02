@@ -91,7 +91,7 @@ export component VectorView inherits Rectangle {
     property <[string]> metric-tips: [
         "Cosine distance, operator <=>. Direction only; the usual choice for text embeddings.",
         "Euclidean (L2) distance, operator <->.",
-        "Negative inner product, operator <#>. For unit-length vectors it ranks like cosine.",
+        "Negative inner product, operator <#>. For vectors of length 1 it ranks like cosine.",
         "Manhattan (L1) distance, operator <+>.",
     ];
 
@@ -489,7 +489,7 @@ export component VectorView inherits Rectangle {
                     }
 
                     if root.text-column >= 0 && !root.hybrid-ok: Text {
-                        text: "Hybrid search needs a single-column primary key on this table.";
+                        text: "Hybrid search needs a primary key of one column on this table.";
                         color: Theme.warning;
                         font-size: Metrics.text-xs;
                     }
@@ -650,7 +650,7 @@ export component VectorView inherits Rectangle {
                     }
 
                     Text {
-                        text: "Nearest-neighbour search";
+                        text: "Nearest neighbour search";
                         color: Theme.foreground;
                         font-size: Metrics.text-md;
                         font-weight: 600;

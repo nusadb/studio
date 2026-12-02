@@ -23,6 +23,9 @@ pub(super) struct ImportState {
     path: PathBuf,
     text: String,
     json: bool,
+    /// A workbook's sheets, and the one being imported; empty for a text file.
+    sheets: Vec<crate::sheet::Sheet>,
+    sheet: usize,
     delimiter: Delimiter,
     pub(super) header: bool,
     pub(super) empty_null: bool,
@@ -36,7 +39,9 @@ pub(super) struct ImportState {
 
 impl ImportState {
     fn reparse(&mut self) -> Result<(), String> {
-        self.parsed = if self.json {
+        self.parsed = if let Some((_, grid)) = self.sheets.get(self.sheet) {
+            import::parse_grid(grid, self.header, self.empty_null)
+        } else if self.json {
             import::parse_json(&self.text)?
         } else {
             import::parse_delimited(&self.text, self.delimiter, self.header, self.empty_null)
@@ -62,7 +67,13 @@ fn choose_file() -> Option<PathBuf> {
     }
     rfd::FileDialog::new()
         .set_title("Import rows from a file")
-        .add_filter("Data files", &["csv", "tsv", "txt", "json"])
+        .add_filter(
+            "Data files",
+            &[
+                "csv", "tsv", "txt", "json", "xlsx", "xlsm", "xlsb", "xls", "ods",
+            ],
+        )
+        .add_filter("Spreadsheets", &crate::sheet::EXTENSIONS)
         .pick_file()
 }
 
@@ -108,26 +119,51 @@ impl Controller {
             );
             return;
         }
-        let text = match std::fs::read(&path) {
-            Ok(bytes) => match String::from_utf8(bytes) {
-                Ok(text) => text,
-                Err(_) => {
-                    self.toast(window, "The file is not UTF-8 text.", true);
+        let sheets = if crate::sheet::is_workbook(&path) {
+            match crate::sheet::read(&path) {
+                Ok(sheets) if sheets.iter().any(|(_, rows)| !rows.is_empty()) => sheets,
+                Ok(_) => {
+                    self.toast(window, "Every sheet of the workbook is empty.", true);
                     return;
                 },
-            },
-            Err(e) => {
-                self.toast(
-                    window,
-                    &format!("Could not read {}: {e}", path.display()),
-                    true,
-                );
-                return;
-            },
+                Err(e) => {
+                    self.toast(window, &e, true);
+                    return;
+                },
+            }
+        } else {
+            Vec::new()
         };
-        let json = path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+        let text = if !sheets.is_empty() {
+            String::new()
+        } else {
+            match std::fs::read(&path) {
+                Ok(bytes) => match String::from_utf8(bytes) {
+                    Ok(text) => text,
+                    Err(_) => {
+                        self.toast(window, "The file is not UTF-8 text.", true);
+                        return;
+                    },
+                },
+                Err(e) => {
+                    self.toast(
+                        window,
+                        &format!("Could not read {}: {e}", path.display()),
+                        true,
+                    );
+                    return;
+                },
+            }
+        };
+        // The first sheet that holds anything.
+        let sheet = sheets
+            .iter()
+            .position(|(_, rows)| !rows.is_empty())
+            .unwrap_or(0);
+        let json = sheets.is_empty()
+            && path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("json"))
             || text
                 .trim_start_matches('\u{feff}')
                 .trim_start()
@@ -145,6 +181,8 @@ impl Controller {
             path,
             text,
             json,
+            sheets,
+            sheet,
             delimiter,
             header: true,
             empty_null: true,
@@ -179,19 +217,32 @@ impl Controller {
         let rows = s.parsed.rows.len();
         window.set_imp_summary(
             format!(
-                "{} · {} rows · {} columns",
-                if s.json {
-                    "JSON array"
+                "{} · {} row{} · {} column{}",
+                if let Some((name, _)) = s.sheets.get(s.sheet) {
+                    format!("sheet {name}")
+                } else if s.json {
+                    "JSON array".to_owned()
                 } else {
-                    "delimited text"
+                    "delimited text".to_owned()
                 },
                 group_thousands(rows),
-                s.parsed.columns.len()
+                if rows == 1 { "" } else { "s" },
+                s.parsed.columns.len(),
+                if s.parsed.columns.len() == 1 { "" } else { "s" }
             )
             .into(),
         );
         window.set_imp_rows(i32::try_from(rows).unwrap_or(i32::MAX));
         window.set_imp_json(s.json);
+        let names: Vec<SharedString> = s.sheets.iter().map(|(n, _)| n.as_str().into()).collect();
+        window.set_imp_sheets(ModelRc::new(VecModel::from(names)));
+        window.set_imp_sheet(
+            s.sheets
+                .get(s.sheet)
+                .map(|(n, _)| n.as_str())
+                .unwrap_or_default()
+                .into(),
+        );
         window.set_imp_delimiter(s.delimiter.label().into());
         window.set_imp_header(s.header);
         window.set_imp_empty_null(s.empty_null);
@@ -280,6 +331,21 @@ impl Controller {
                 return;
             };
             if change(s) { s.reparse().err() } else { None }
+        };
+        self.publish_import(window, problem);
+    }
+
+    pub(super) fn import_sheet(&self, window: &AppWindow, name: &str) {
+        let problem = {
+            let mut guard = self.import.borrow_mut();
+            let Some(s) = guard.as_mut() else {
+                return;
+            };
+            let Some(i) = s.sheets.iter().position(|(n, _)| n == name) else {
+                return;
+            };
+            s.sheet = i;
+            s.reparse().err()
         };
         self.publish_import(window, problem);
     }

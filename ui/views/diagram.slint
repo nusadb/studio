@@ -167,12 +167,18 @@ export component DiagramView inherits Rectangle {
                     font-family: Metrics.font-mono;
                     vertical-alignment: center;
                     horizontal-stretch: 0;
+                    min-width: 0px;
+                    overflow: elide;
                 }
 
                 Rectangle { }
 
+                // The search box gives way first on a narrow window.
                 Rectangle {
-                    width: 170px;
+                    min-width: 110px;
+                    preferred-width: 170px;
+                    max-width: 170px;
+                    horizontal-stretch: 0;
                     height: 26px;
                     y: (parent.height - self.height) / 2;
                     border-radius: Metrics.radius-sm;
@@ -267,7 +273,7 @@ export component DiagramView inherits Rectangle {
                     alignment: center;
 
                     AppButton {
-                        label: "Re-layout";
+                        label: "Arrange";
                         tooltip: "Put every box back where the automatic layout places it";
                         variant: "ghost";
                         size: "sm";

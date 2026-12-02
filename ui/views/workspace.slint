@@ -1,9 +1,9 @@
 import { ScrollView } from "std-widgets.slint";
-import { Theme, Metrics } from "../theme.slint";
+import { Theme, Metrics, PaletteStore, CellPreview } from "../theme.slint";
 import { SqlLayer, GridColumn, GridRow, MessageRow, HistoryRow, PlanRow, QueryTabRow, CompletionRow, NotifyRow, ResultPart, ChartBar, ChartPoint, ChartTick, ChartSlice } from "../models.slint";
 import { ChartView } from "chart_view.slint";
 import { PivotView } from "pivot_view.slint";
-import { PivotStore, SelectionStore } from "../stores.slint";
+import { PivotStore, SelectionStore, ChartStore } from "../stores.slint";
 import { NotificationsPanel } from "notifications.slint";
 import { Icon } from "../components/icon.slint";
 import { AppButton } from "../components/app_button.slint";
@@ -41,8 +41,9 @@ component ResultTab inherits Rectangle {
     background: Colors.transparent;
 
     tab-row := HorizontalLayout {
-        padding-left: Metrics.s3;
-        padding-right: Metrics.s3;
+        // Snug enough that every tab still fits a narrow window.
+        padding-left: 9px;
+        padding-right: 9px;
         spacing: 5px;
 
         Text {
@@ -130,29 +131,6 @@ export component Workspace inherits Rectangle {
     in property <int> result-part;
     callback pick-part(int);
     // Chart tab: what is drawn, set by the controller from the showing result.
-    in property <[string]> chart-columns;
-    in property <string> chart-kind: "bar";
-    in property <int> chart-x: -1;
-    in property <int> chart-y: -1;
-    in property <string> chart-agg: "sum";
-    in property <int> chart-series: -1;
-    in property <string> chart-order: "result";
-    in property <int> chart-top: -1;
-    in property <[ChartSlice]> chart-slices;
-    in property <[string]> chart-legend;
-    in property <[ChartBar]> chart-bars;
-    in property <[ChartPoint]> chart-points;
-    in property <string> chart-line;
-    in property <[ChartTick]> chart-x-ticks;
-    in property <[ChartTick]> chart-y-ticks;
-    in property <string> chart-x-title;
-    in property <string> chart-y-title;
-    in property <string> chart-note;
-    callback chart-opened();
-    callback chart-set(string, int, string);
-    callback chart-copy-data();
-    callback chart-export();
-    callback chart-copy();
     in property <string> json-text;
     in property <[PlanRow]> plan-rows;
     in property <[HistoryRow]> history;
@@ -251,6 +229,7 @@ export component Workspace inherits Rectangle {
     callback replace-all();
     callback format-sql();
     callback file-save();
+    callback favourite-save();
     callback file-save-as();
     callback tab-select(int);
     callback tab-close(int);
@@ -572,6 +551,21 @@ export component Workspace inherits Rectangle {
                     }
                 }
 
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+
+                    AppButton {
+                        icon: "star";
+                        tooltip: "Save to favourites (open them again from " + (Keys.mac ? "⌘K" : "Ctrl+K") + ")";
+                        variant: "ghost";
+                        size: "sm";
+                        clicked => {
+                            root.favourite-save();
+                        }
+                    }
+                }
+
                 // Shown only while it matters: an open transaction holds locks, a failed one
                 // refuses everything but ROLLBACK.
                 if root.txn-state != "idle": VerticalLayout {
@@ -595,7 +589,7 @@ export component Workspace inherits Rectangle {
 
                     AppButton {
                         icon: "code";
-                        tooltip: "Lay the script out: keywords upper-case, one clause per line (" + Keys.format + "). Strings, names and comments are untouched.";
+                        tooltip: "Lay the script out: keywords in upper case, one clause per line (" + Keys.format + "). Strings, names and comments are untouched.";
                         variant: "ghost";
                         size: "sm";
                         clicked => {
@@ -1040,7 +1034,7 @@ export component Workspace inherits Rectangle {
                         active-id: root.result-tab;
                         picked => {
                             root.result-tab = "chart";
-                            root.chart-opened();
+                            ChartStore.opened();
                         }
                     }
 
@@ -1083,7 +1077,9 @@ export component Workspace inherits Rectangle {
                         }
                     }
 
-                    Rectangle { }
+                    Rectangle {
+                        horizontal-stretch: 0;
+                    }
 
                     if root.result-tab == "results" && root.columns.length > 0: HorizontalLayout {
                         spacing: 2px;
@@ -1094,7 +1090,7 @@ export component Workspace inherits Rectangle {
 
                             AppButton {
                                 icon: "copy";
-                                tooltip: "Copy the selected row (tab-separated)";
+                                tooltip: "Copy the selected row, separated by tabs";
                                 variant: "ghost";
                                 size: "sm";
                                 enabled: root.selected-row >= 0;
@@ -1157,6 +1153,8 @@ export component Workspace inherits Rectangle {
                         }
                     }
 
+                    // Rows and time; the status bar says the same, so on a narrow window this
+                    // gives way first.
                     Text {
                         text: root.running
                             ? "Running… " + Math.floor(root.running-tenths / 10) + "." + Math.mod(root.running-tenths, 10) + " s"
@@ -1165,7 +1163,10 @@ export component Workspace inherits Rectangle {
                         font-size: Metrics.text-sm;
                         font-family: Metrics.font-mono;
                         vertical-alignment: center;
-                        horizontal-stretch: 0;
+                        horizontal-alignment: right;
+                        overflow: elide;
+                        min-width: 0px;
+                        horizontal-stretch: 1;
                     }
                 }
             }
@@ -1357,8 +1358,8 @@ export component Workspace inherits Rectangle {
                     }
 
                     if root.cell-open: CellViewer {
-                        min-height: root.results-editable ? 132px : 100px;
-                        max-height: root.results-editable ? 132px : 100px;
+                        min-height: CellPreview.binary ? 220px : root.results-editable ? 132px : 100px;
+                        max-height: CellPreview.binary ? 220px : root.results-editable ? 132px : 100px;
                         editable: root.results-editable;
                         staged: root.cell-staged;
                         apply(text) => {
@@ -1519,38 +1520,7 @@ export component Workspace inherits Rectangle {
 
                 if root.result-tab == "pivot": PivotView { }
 
-                if root.result-tab == "chart": ChartView {
-                    columns: root.chart-columns;
-                    kind: root.chart-kind;
-                    x-col: root.chart-x;
-                    y-col: root.chart-y;
-                    series-col: root.chart-series;
-                    agg: root.chart-agg;
-                    order: root.chart-order;
-                    top: root.chart-top;
-                    bars: root.chart-bars;
-                    points: root.chart-points;
-                    slices: root.chart-slices;
-                    legend: root.chart-legend;
-                    joined: root.chart-line != "";
-                    x-ticks: root.chart-x-ticks;
-                    y-ticks: root.chart-y-ticks;
-                    x-title: root.chart-x-title;
-                    y-title: root.chart-y-title;
-                    note: root.chart-note;
-                    set(what, n, t) => {
-                        root.chart-set(what, n, t);
-                    }
-                    copy-data => {
-                        root.chart-copy-data();
-                    }
-                    export-svg => {
-                        root.chart-export();
-                    }
-                    copy-svg => {
-                        root.chart-copy();
-                    }
-                }
+                if root.result-tab == "chart": ChartView { }
 
                 if root.result-tab == "json": TextPane {
                     text: root.json-text;
@@ -1755,6 +1725,10 @@ export component Workspace inherits Rectangle {
                 }
                 if (Keys.primary(event.modifiers.control, event.modifiers.meta) && Keys.is(event.text, "o")) {
                     root.file-open();
+                    return accept;
+                }
+                if (Keys.primary(event.modifiers.control, event.modifiers.meta) && Keys.is(event.text, "k")) {
+                    PaletteStore.open = true;
                     return accept;
                 }
                 return reject;

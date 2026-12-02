@@ -1,11 +1,12 @@
 import { ScrollView } from "std-widgets.slint";
-import { Theme, Metrics } from "../theme.slint";
+import { Theme, Metrics, Prefs, SettingsFind } from "../theme.slint";
 import { Keys } from "../keys.slint";
 import { Toggle } from "../components/toggle.slint";
+import { Icon } from "../components/icon.slint";
 import { AppButton } from "../components/app_button.slint";
 
-// Preferences on one page in two columns: the settings on the left, the keyboard shortcuts
-// for this platform on the right. Every change is saved at once.
+// Preferences, one category at a time, chosen in the list on the left. Typing in the search box shows the matching settings of every category instead.
+// Every change is saved at once.
 
 // One choice among a few, as a row of chips (the same control as the server environment).
 component Choice inherits Rectangle {
@@ -38,52 +39,75 @@ component Choice inherits Rectangle {
 }
 
 // A labelled setting: name and one line of explanation on the left, the control on the right.
-component Row inherits HorizontalLayout {
+// While searching, a setting that does not match folds away.
+component Row inherits Rectangle {
     in property <string> name;
     in property <string> note;
+    property <bool> shown: SettingsFind.query == "" || SettingsFind.hit(root.name + " " + root.note, SettingsFind.query);
 
-    spacing: Metrics.s4;
-    padding-top: Metrics.s2;
-    padding-bottom: Metrics.s2;
+    visible: root.shown;
+    height: root.shown ? line.preferred-height : 0px;
 
-    VerticalLayout {
-        alignment: center;
-        spacing: 2px;
-        horizontal-stretch: 1;
-
-        Text {
-            text: root.name;
-            color: Theme.foreground;
-            font-size: Metrics.text-md;
-        }
-
-        if root.note != "": Text {
-            text: root.note;
-            color: Theme.muted-fg;
-            font-size: Metrics.text-sm;
-            wrap: word-wrap;
-        }
+    // A rule under each setting keeps long pages easy to scan.
+    Rectangle {
+        y: parent.height - 1px;
+        height: 1px;
+        background: Theme.border.with-alpha(0.6);
     }
 
-    VerticalLayout {
-        alignment: center;
-        horizontal-stretch: 0;
+    line := HorizontalLayout {
+        spacing: Metrics.s4;
+        padding-top: 10px;
+        padding-bottom: 10px;
 
-        @children
+        VerticalLayout {
+            alignment: center;
+            spacing: 2px;
+            horizontal-stretch: 1;
+
+            Text {
+                text: root.name;
+                color: Theme.foreground;
+                font-size: Metrics.text-md;
+            }
+
+            if root.note != "": Text {
+                text: root.note;
+                color: Theme.muted-fg;
+                font-size: Metrics.text-sm;
+                wrap: word-wrap;
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+
+            @children
+        }
     }
 }
 
-component Section inherits Text {
+// A small heading that groups the settings of a long category.
+component Heading inherits Text {
+    in property <bool> shown: true;
+
+    visible: root.shown;
+    height: root.shown ? 34px : 0px;
     color: Theme.muted-fg;
     font-size: Metrics.text-xs;
     font-weight: 600;
+    vertical-alignment: bottom;
 }
 
 component Shortcut inherits HorizontalLayout {
     in property <string> action;
     in property <string> keys;
 
-    height: 28px;
+    // A long action wraps onto a second line rather than being cut on a narrow window.
+    min-height: 28px;
+    padding-top: 4px;
+    padding-bottom: 4px;
     spacing: Metrics.s3;
 
     Text {
@@ -91,7 +115,8 @@ component Shortcut inherits HorizontalLayout {
         color: Theme.foreground;
         font-size: Metrics.text-sm;
         vertical-alignment: center;
-        overflow: elide;
+        wrap: word-wrap;
+        horizontal-stretch: 1;
     }
 
     Text {
@@ -105,79 +130,404 @@ component Shortcut inherits HorizontalLayout {
     }
 }
 
+// A category in the list on the left.
+component NavItem inherits Rectangle {
+    in property <string> label;
+    in property <string> icon;
+    in property <bool> active;
+    callback picked();
+
+    height: 30px;
+    border-radius: Metrics.radius-sm;
+    background: root.active ? Theme.primary.with-alpha(0.14)
+        : touch.has-hover ? Theme.sidebar-accent
+        : Colors.transparent;
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 8px;
+        spacing: 9px;
+
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+
+            Icon {
+                name: root.icon;
+                tint: root.active ? Theme.primary : Theme.muted-fg;
+                size: 14px;
+            }
+        }
+
+        Text {
+            text: root.label;
+            color: root.active ? Theme.foreground : Theme.sidebar-fg;
+            font-size: Metrics.text-sm;
+            font-weight: root.active ? 600 : 400;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { root.picked(); }
+    }
+}
+
+// The heading of a category.
+component PageTitle inherits Text {
+    color: Theme.foreground;
+    font-size: Metrics.text-lg;
+    font-weight: 600;
+    height: 44px;
+    vertical-alignment: center;
+}
+
 export component SettingsView inherits Rectangle {
     in-out property <int> page-size: 200;
     in-out property <bool> details-panel;
-    in-out property <int> result-rows: 1000;
+    in-out property <int> result-rows: 0;
     in-out property <int> history: 100;
     in property <string> version;
     in property <string> driver;
     in property <string> folder;
+    // The operating system's colour scheme, for the System theme.
+    in property <bool> system-dark;
+    // The category shown: general, appearance, editor, navigator, data, query, export, keys
+    // or about.
+    in-out property <string> section: "general";
+    // Whether the search finds anything at all.
+    property <bool> found: SettingsFind.hit("General Restore open tabs Reopen the Query tabs and their SQL from the last session. Reopen the last database Connect to the database that was open when Studio closed. Confirm before quitting Ask when unsaved edits or an open transaction would be lost. Connect timeout How long to wait for a server before giving up. Restore defaults Every setting on every page back to how Studio first started. Servers and history stay.", SettingsFind.query) || SettingsFind.hit("Appearance Theme System follows the light or dark setting of your computer. Density Row height in the grids and the navigator. Details panel A panel on the right with the selected object's details.", SettingsFind.query) || SettingsFind.hit("SQL editor Word wrap Long lines continue on the next line Font size The SQL editor and the value panel. Line numbers  Suggest while typing Tables, columns and keywords as you type. Ctrl+Space always works. Keywords in Format SQL How Format SQL writes SELECT, FROM and the other keywords.", SettingsFind.query) || SettingsFind.hit("Navigator System schemas List information_schema with the other schemas. Column types Show the type beside each column name, as in id (int). Row counts Count the rows of every table when a Tables folder opens. Exact, so slow on very large tables.", SettingsFind.query) || SettingsFind.hit("Data grid Rows per page How many rows the Data screen loads at a time. NULL shown as In every grid. NULL stays grey and italic, so it never reads as text. Striped rows Shade every other row.", SettingsFind.query) || SettingsFind.hit("Query execution Rows kept in the results All: only a LIMIT in the SQL cuts a result. Export always writes every row. Commit Manual: a script opens a transaction that stays open until Commit or Rollback. Statement timeout The server cancels a statement that runs longer. When a statement fails In a script of several statements. Confirm on development servers Ask before DROP, TRUNCATE, or DELETE and UPDATE without WHERE. Production servers always ask. History How many scripts the History tab keeps.", SettingsFind.query) || SettingsFind.hit("Export CSV separator Semicolon suits Excel in regions that write decimals with a comma. CSV header row Column names on the first line.", SettingsFind.query) || SettingsFind.hit("Keyboard shortcuts Run statement at cursor or selection Run whole script Completion Format SQL Find / replace New / close query tab Open / save script Save script as Grid: copy / paste cells Grid: undo / redo staged edit Grid: select all cells Grid: clear selected cells Grid: save staged edits Grid: extend selection Grid: edit cell Value panel: apply Navigator: rename Navigator: edit server or structure Navigator: refresh Navigator: drop Navigator: copy name", SettingsFind.query);
     callback changed();
+    callback restore();
     callback copy(string);
 
     background: Theme.background;
 
-    VerticalLayout {
-        // Header, like the other whole-width screens.
+    HorizontalLayout {
+        // ── Search and categories ────────────────────────────────────────────
         Rectangle {
-            min-height: 52px;
-            max-height: 52px;
-            vertical-stretch: 0;
+            min-width: 220px;
+            max-width: 220px;
+            horizontal-stretch: 0;
+            background: Theme.sidebar;
 
             Rectangle {
-                y: parent.height - 1px;
-                height: 1px;
-                width: parent.width;
+                x: parent.width - 1px;
+                width: 1px;
                 background: Theme.border;
             }
 
-            HorizontalLayout {
-                padding-left: Metrics.s5;
+            VerticalLayout {
+                padding: Metrics.s2;
+                padding-top: Metrics.s3;
+                spacing: 2px;
+                alignment: start;
 
                 Text {
                     text: "Settings";
                     color: Theme.foreground;
                     font-size: Metrics.text-lg;
                     font-weight: 600;
+                    height: 32px;
                     vertical-alignment: center;
+                    x: 6px;
                 }
+
+                // Search across every category.
+                Rectangle {
+                    height: 30px;
+                    border-radius: Metrics.radius;
+                    border-width: 1px;
+                    border-color: find.has-focus ? Theme.primary : Theme.border;
+                    background: Theme.input-bg;
+
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        padding-right: 6px;
+                        spacing: 6px;
+
+                        VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 0;
+
+                            Icon {
+                                name: "search";
+                                tint: Theme.muted-fg;
+                                size: 12px;
+                            }
+                        }
+
+                        find := TextInput {
+                            text <=> SettingsFind.query;
+                            vertical-alignment: center;
+                            single-line: true;
+                            font-size: Metrics.text-sm;
+                            color: Theme.foreground;
+                            selection-background-color: Theme.primary.with-alpha(0.35);
+
+                            if self.text == "": Text {
+                                x: 0;
+                                width: parent.width;
+                                horizontal-alignment: left;
+                                text: "Search settings";
+                                color: Theme.muted-fg;
+                                font-size: Metrics.text-sm;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        if SettingsFind.query != "": VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 0;
+
+                            AppButton {
+                                icon: "close";
+                                tooltip: "Clear the search";
+                                variant: "ghost";
+                                size: "sm";
+                                height: 20px;
+                                clicked => { SettingsFind.query = ""; }
+                            }
+                        }
+                    }
+                }
+
+                Rectangle { height: Metrics.s2; }
+
+                    NavItem {
+                        label: "General";
+                        icon: "settings";
+                        active: SettingsFind.query == "" && root.section == "general";
+                        picked => { SettingsFind.query = ""; root.section = "general"; }
+                    }
+                    NavItem {
+                        label: "Appearance";
+                        icon: "sun";
+                        active: SettingsFind.query == "" && root.section == "appearance";
+                        picked => { SettingsFind.query = ""; root.section = "appearance"; }
+                    }
+                    NavItem {
+                        label: "SQL editor";
+                        icon: "code";
+                        active: SettingsFind.query == "" && root.section == "editor";
+                        picked => { SettingsFind.query = ""; root.section = "editor"; }
+                    }
+                    NavItem {
+                        label: "Navigator";
+                        icon: "folder";
+                        active: SettingsFind.query == "" && root.section == "navigator";
+                        picked => { SettingsFind.query = ""; root.section = "navigator"; }
+                    }
+                    NavItem {
+                        label: "Data grid";
+                        icon: "table";
+                        active: SettingsFind.query == "" && root.section == "data";
+                        picked => { SettingsFind.query = ""; root.section = "data"; }
+                    }
+                    NavItem {
+                        label: "Query execution";
+                        icon: "bolt";
+                        active: SettingsFind.query == "" && root.section == "query";
+                        picked => { SettingsFind.query = ""; root.section = "query"; }
+                    }
+                    NavItem {
+                        label: "Export";
+                        icon: "download";
+                        active: SettingsFind.query == "" && root.section == "export";
+                        picked => { SettingsFind.query = ""; root.section = "export"; }
+                    }
+                    NavItem {
+                        label: "Keyboard shortcuts";
+                        icon: "tag";
+                        active: SettingsFind.query == "" && root.section == "keys";
+                        picked => { SettingsFind.query = ""; root.section = "keys"; }
+                    }
+                    NavItem {
+                        label: "About";
+                        icon: "info";
+                        active: SettingsFind.query == "" && root.section == "about";
+                        picked => { SettingsFind.query = ""; root.section = "about"; }
+                    }
             }
         }
 
+        // ── The chosen category, or the search results ───────────────────────
         scroll := ScrollView {
             HorizontalLayout {
                 width: scroll.visible-width;
-                padding: Metrics.s5;
-                spacing: Metrics.s6;
+                alignment: start;
 
-                // ── Settings ─────────────────────────────────────────────────
                 VerticalLayout {
-                    horizontal-stretch: 1;
+                    min-width: min(scroll.visible-width, 760px);
+                    max-width: min(scroll.visible-width, 760px);
+                    padding: Metrics.s5;
+                    padding-left: Metrics.s6;
+                    padding-top: Metrics.s3;
                     alignment: start;
-                    spacing: Metrics.s1;
 
-                    Section { text: "APPEARANCE"; }
+                if SettingsFind.query == "" ? root.section == "general" : SettingsFind.hit("General Restore open tabs Reopen the Query tabs and their SQL from the last session. Reopen the last database Connect to the database that was open when Studio closed. Confirm before quitting Ask when unsaved edits or an open transaction would be lost. Connect timeout How long to wait for a server before giving up. Restore defaults Every setting on every page back to how Studio first started. Servers and history stay.", SettingsFind.query): VerticalLayout {
+                    alignment: start;
+                    spacing: 0px;
+
+                    PageTitle { text: "General"; }
+
+                    Heading {
+                        text: "STARTUP AND EXIT";
+                        shown: SettingsFind.query == "";
+                    }
+
+                    Row {
+                        name: "Reopen the last database";
+                        note: "Connect to the database that was open when Studio closed.";
+                        Toggle {
+                            checked <=> Prefs.reopen-last;
+                            toggled => { root.changed(); }
+                        }
+                    }
+
+                    Row {
+                        name: "Restore open tabs";
+                        note: "Reopen the Query tabs and their SQL from the last session.";
+                        Toggle {
+                            checked <=> Prefs.restore-tabs;
+                            toggled => { root.changed(); }
+                        }
+                    }
+
+                    Row {
+                        name: "Confirm before quitting";
+                        note: "Ask when unsaved edits or an open transaction would be lost.";
+                        Toggle {
+                            checked <=> Prefs.confirm-exit;
+                            toggled => { root.changed(); }
+                        }
+                    }
+
+                    Heading {
+                        text: "CONNECTIONS";
+                        shown: SettingsFind.query == "";
+                    }
+
+                    Row {
+                        name: "Connect timeout";
+                        note: "How long to wait for a server before giving up.";
+                        HorizontalLayout {
+                            spacing: Metrics.s1;
+                            Choice {
+                                label: "5 s";
+                                active: Prefs.connect-timeout == 5;
+                                picked => { Prefs.connect-timeout = 5; root.changed(); }
+                            }
+                            Choice {
+                                label: "8 s";
+                                active: Prefs.connect-timeout == 8;
+                                picked => { Prefs.connect-timeout = 8; root.changed(); }
+                            }
+                            Choice {
+                                label: "15 s";
+                                active: Prefs.connect-timeout == 15;
+                                picked => { Prefs.connect-timeout = 15; root.changed(); }
+                            }
+                            Choice {
+                                label: "30 s";
+                                active: Prefs.connect-timeout == 30;
+                                picked => { Prefs.connect-timeout = 30; root.changed(); }
+                            }
+                        }
+                    }
+
+                    Heading {
+                        text: "SETTINGS";
+                        shown: SettingsFind.query == "";
+                    }
+
+                    Row {
+                        name: "Restore defaults";
+                        note: "Every setting on every page back to how Studio first started. Servers and history stay.";
+                        AppButton {
+                            label: "Restore defaults";
+                            icon: "undo";
+                            variant: "outline";
+                            size: "sm";
+                            clicked => { root.restore(); }
+                        }
+                    }
+
+                }
+
+                if SettingsFind.query == "" ? root.section == "appearance" : SettingsFind.hit("Appearance Theme System follows the light or dark setting of your computer. Density Row height in the grids and the navigator. Details panel A panel on the right with the selected object's details.", SettingsFind.query): VerticalLayout {
+                    alignment: start;
+                    spacing: 0px;
+
+                    PageTitle { text: "Appearance"; }
 
                     Row {
                         name: "Theme";
+                        note: "System follows the light or dark setting of your computer.";
                         HorizontalLayout {
                             spacing: Metrics.s1;
                             Choice {
                                 label: "Light";
-                                active: !Theme.dark;
-                                picked => { Theme.dark = false; root.changed(); }
+                                active: Prefs.theme == "light";
+                                picked => { Prefs.theme = "light"; Theme.dark = false; root.changed(); }
                             }
                             Choice {
                                 label: "Dark";
-                                active: Theme.dark;
-                                picked => { Theme.dark = true; root.changed(); }
+                                active: Prefs.theme == "dark";
+                                picked => { Prefs.theme = "dark"; Theme.dark = true; root.changed(); }
+                            }
+                            Choice {
+                                label: "System";
+                                active: Prefs.theme == "system";
+                                picked => { Prefs.theme = "system"; Theme.dark = root.system-dark; root.changed(); }
                             }
                         }
                     }
 
                     Row {
-                        name: "Editor font size";
+                        name: "Density";
+                        note: "Row height in the grids and the navigator.";
+                        HorizontalLayout {
+                            spacing: Metrics.s1;
+                            Choice {
+                                label: "Compact";
+                                active: Prefs.density == "compact";
+                                picked => { Prefs.density = "compact"; root.changed(); }
+                            }
+                            Choice {
+                                label: "Normal";
+                                active: Prefs.density == "normal";
+                                picked => { Prefs.density = "normal"; root.changed(); }
+                            }
+                            Choice {
+                                label: "Comfortable";
+                                active: Prefs.density == "comfortable";
+                                picked => { Prefs.density = "comfortable"; root.changed(); }
+                            }
+                        }
+                    }
+
+                    Row {
+                        name: "Details panel";
+                        note: "A panel on the right with the selected object's details.";
+                        Toggle {
+                            checked <=> root.details-panel;
+                            toggled => { root.changed(); }
+                        }
+                    }
+
+                }
+
+                if SettingsFind.query == "" ? root.section == "editor" : SettingsFind.hit("SQL editor Word wrap Long lines continue on the next line Font size The SQL editor and the value panel. Line numbers  Suggest while typing Tables, columns and keywords as you type. Ctrl+Space always works. Keywords in Format SQL How Format SQL writes SELECT, FROM and the other keywords.", SettingsFind.query): VerticalLayout {
+                    alignment: start;
+                    spacing: 0px;
+
+                    PageTitle { text: "SQL editor"; }
+
+                    Row {
+                        name: "Font size";
                         note: "The SQL editor and the value panel.";
                         HorizontalLayout {
                             spacing: Metrics.s1;
@@ -189,8 +539,93 @@ export component SettingsView inherits Rectangle {
                         }
                     }
 
-                    Rectangle { height: Metrics.s3; }
-                    Section { text: "DATA"; }
+                    Row {
+                        name: "Line numbers";
+                        note: "";
+                        Toggle {
+                            checked <=> Prefs.line-numbers;
+                            toggled => { root.changed(); }
+                        }
+                    }
+
+                    Row {
+                        name: "Word wrap";
+                        note: "Long lines continue on the next line instead of scrolling sideways.";
+                        Toggle {
+                            checked <=> Prefs.word-wrap;
+                            toggled => { root.changed(); }
+                        }
+                    }
+
+                    Row {
+                        name: "Suggest while typing";
+                        note: "Tables, columns and keywords as you type. Ctrl+Space always works.";
+                        Toggle {
+                            checked <=> Prefs.suggest;
+                            toggled => { root.changed(); }
+                        }
+                    }
+
+                    Row {
+                        name: "Keywords in Format SQL";
+                        note: "How Format SQL writes SELECT, FROM and the other keywords.";
+                        HorizontalLayout {
+                            spacing: Metrics.s1;
+                            Choice {
+                                label: "SELECT";
+                                active: Prefs.keyword-upper;
+                                picked => { Prefs.keyword-upper = true; root.changed(); }
+                            }
+                            Choice {
+                                label: "select";
+                                active: !Prefs.keyword-upper;
+                                picked => { Prefs.keyword-upper = false; root.changed(); }
+                            }
+                        }
+                    }
+
+                }
+
+                if SettingsFind.query == "" ? root.section == "navigator" : SettingsFind.hit("Navigator System schemas List information_schema with the other schemas. Column types Show the type beside each column name, as in id (int). Row counts Count the rows of every table when a Tables folder opens. Exact, so slow on very large tables.", SettingsFind.query): VerticalLayout {
+                    alignment: start;
+                    spacing: 0px;
+
+                    PageTitle { text: "Navigator"; }
+
+                    Row {
+                        name: "System schemas";
+                        note: "List information_schema with the other schemas.";
+                        Toggle {
+                            checked <=> Prefs.show-system;
+                            toggled => { root.changed(); }
+                        }
+                    }
+
+                    Row {
+                        name: "Column types";
+                        note: "Show the type beside each column name, as in id (int).";
+                        Toggle {
+                            checked <=> Prefs.column-types;
+                            toggled => { root.changed(); }
+                        }
+                    }
+
+                    Row {
+                        name: "Row counts";
+                        note: "Count the rows of every table when a Tables folder opens. Exact, so slow on very large tables.";
+                        Toggle {
+                            checked <=> Prefs.count-rows;
+                            toggled => { root.changed(); }
+                        }
+                    }
+
+                }
+
+                if SettingsFind.query == "" ? root.section == "data" : SettingsFind.hit("Data grid Rows per page How many rows the Data screen loads at a time. NULL shown as In every grid. NULL stays grey and italic, so it never reads as text. Striped rows Shade every other row.", SettingsFind.query): VerticalLayout {
+                    alignment: start;
+                    spacing: 0px;
+
+                    PageTitle { text: "Data grid"; }
 
                     Row {
                         name: "Rows per page";
@@ -205,19 +640,129 @@ export component SettingsView inherits Rectangle {
                         }
                     }
 
-                    Rectangle { height: Metrics.s3; }
-                    Section { text: "QUERY"; }
+                    Row {
+                        name: "NULL shown as";
+                        note: "In every grid. NULL stays grey and italic, so it never reads as text.";
+                        HorizontalLayout {
+                            spacing: Metrics.s1;
+                            Choice {
+                                label: "NULL";
+                                active: Prefs.null-text == "NULL";
+                                picked => { Prefs.null-text = "NULL"; root.changed(); }
+                            }
+                            Choice {
+                                label: "null";
+                                active: Prefs.null-text == "null";
+                                picked => { Prefs.null-text = "null"; root.changed(); }
+                            }
+                            Choice {
+                                label: "Empty";
+                                active: Prefs.null-text == "empty";
+                                picked => { Prefs.null-text = "empty"; root.changed(); }
+                            }
+                        }
+                    }
+
+                    Row {
+                        name: "Striped rows";
+                        note: "Shade every other row.";
+                        Toggle {
+                            checked <=> Prefs.striped;
+                            toggled => { root.changed(); }
+                        }
+                    }
+
+                }
+
+                if SettingsFind.query == "" ? root.section == "query" : SettingsFind.hit("Query execution Rows kept in the results All: only a LIMIT in the SQL cuts a result. Export always writes every row. Commit Manual: a script opens a transaction that stays open until Commit or Rollback. Statement timeout The server cancels a statement that runs longer. When a statement fails In a script of several statements. Confirm on development servers Ask before DROP, TRUNCATE, or DELETE and UPDATE without WHERE. Production servers always ask. History How many scripts the History tab keeps.", SettingsFind.query): VerticalLayout {
+                    alignment: start;
+                    spacing: 0px;
+
+                    PageTitle { text: "Query execution"; }
 
                     Row {
                         name: "Rows kept in the results";
-                        note: "A larger result is cut there; Export always writes every row.";
+                        note: "All: only a LIMIT in the SQL cuts a result. Export always writes every row.";
                         HorizontalLayout {
                             spacing: Metrics.s1;
-                            for n in [500, 1000, 5000, 10000]: Choice {
-                                label: n == 1000 ? "1,000" : n == 5000 ? "5,000" : n == 10000 ? "10,000" : n;
+                            for n in [0, 10000, 100000, 1000000]: Choice {
+                                label: n == 0 ? "All" : n == 10000 ? "10,000" : n == 100000 ? "100,000" : "1,000,000";
                                 active: root.result-rows == n;
                                 picked => { root.result-rows = n; root.changed(); }
                             }
+                        }
+                    }
+
+                    Row {
+                        name: "Commit";
+                        note: "Manual: a script opens a transaction that stays open until Commit or Rollback.";
+                        HorizontalLayout {
+                            spacing: Metrics.s1;
+                            Choice {
+                                label: "Auto";
+                                active: Prefs.auto-commit;
+                                picked => { Prefs.auto-commit = true; root.changed(); }
+                            }
+                            Choice {
+                                label: "Manual";
+                                active: !Prefs.auto-commit;
+                                picked => { Prefs.auto-commit = false; root.changed(); }
+                            }
+                        }
+                    }
+
+                    Row {
+                        name: "Statement timeout";
+                        note: "The server cancels a statement that runs longer.";
+                        HorizontalLayout {
+                            spacing: Metrics.s1;
+                            Choice {
+                                label: "None";
+                                active: Prefs.statement-timeout == 0;
+                                picked => { Prefs.statement-timeout = 0; root.changed(); }
+                            }
+                            Choice {
+                                label: "30 s";
+                                active: Prefs.statement-timeout == 30;
+                                picked => { Prefs.statement-timeout = 30; root.changed(); }
+                            }
+                            Choice {
+                                label: "5 min";
+                                active: Prefs.statement-timeout == 300;
+                                picked => { Prefs.statement-timeout = 300; root.changed(); }
+                            }
+                            Choice {
+                                label: "30 min";
+                                active: Prefs.statement-timeout == 1800;
+                                picked => { Prefs.statement-timeout = 1800; root.changed(); }
+                            }
+                        }
+                    }
+
+                    Row {
+                        name: "When a statement fails";
+                        note: "In a script of several statements.";
+                        HorizontalLayout {
+                            spacing: Metrics.s1;
+                            Choice {
+                                label: "Stop";
+                                active: Prefs.stop-on-error;
+                                picked => { Prefs.stop-on-error = true; root.changed(); }
+                            }
+                            Choice {
+                                label: "Continue";
+                                active: !Prefs.stop-on-error;
+                                picked => { Prefs.stop-on-error = false; root.changed(); }
+                            }
+                        }
+                    }
+
+                    Row {
+                        name: "Confirm on development servers";
+                        note: "Ask before DROP, TRUNCATE, or DELETE and UPDATE without WHERE. Production servers always ask.";
+                        Toggle {
+                            checked <=> Prefs.confirm-dev;
+                            toggled => { root.changed(); }
                         }
                     }
 
@@ -234,20 +779,97 @@ export component SettingsView inherits Rectangle {
                         }
                     }
 
-                    Rectangle { height: Metrics.s3; }
-                    Section { text: "LAYOUT"; }
+                }
+
+                if SettingsFind.query == "" ? root.section == "export" : SettingsFind.hit("Export CSV separator Semicolon suits Excel in regions that write decimals with a comma. CSV header row Column names on the first line.", SettingsFind.query): VerticalLayout {
+                    alignment: start;
+                    spacing: 0px;
+
+                    PageTitle { text: "Export"; }
 
                     Row {
-                        name: "Details panel";
-                        note: "A panel on the right with the selected object's details.";
+                        name: "CSV separator";
+                        note: "Semicolon suits Excel in regions that write decimals with a comma.";
+                        HorizontalLayout {
+                            spacing: Metrics.s1;
+                            Choice {
+                                label: "Comma";
+                                active: Prefs.csv-separator == "comma";
+                                picked => { Prefs.csv-separator = "comma"; root.changed(); }
+                            }
+                            Choice {
+                                label: "Semicolon";
+                                active: Prefs.csv-separator == "semicolon";
+                                picked => { Prefs.csv-separator = "semicolon"; root.changed(); }
+                            }
+                            Choice {
+                                label: "Tab";
+                                active: Prefs.csv-separator == "tab";
+                                picked => { Prefs.csv-separator = "tab"; root.changed(); }
+                            }
+                        }
+                    }
+
+                    Row {
+                        name: "CSV header row";
+                        note: "Column names on the first line.";
                         Toggle {
-                            checked <=> root.details-panel;
+                            checked <=> Prefs.csv-header;
                             toggled => { root.changed(); }
                         }
                     }
 
-                    Rectangle { height: Metrics.s3; }
-                    Section { text: "ABOUT"; }
+                }
+
+                if SettingsFind.query == "" ? root.section == "keys" : SettingsFind.hit("Keyboard shortcuts Run statement at cursor or selection Run whole script Completion Format SQL Find / replace New / close query tab Open / save script Save script as Grid: copy / paste cells Grid: undo / redo staged edit Grid: select all cells Grid: clear selected cells Grid: save staged edits Grid: extend selection Grid: edit cell Value panel: apply Navigator: rename Navigator: edit server or structure Navigator: refresh Navigator: drop Navigator: copy name", SettingsFind.query): VerticalLayout {
+                    alignment: start;
+                    spacing: 0px;
+
+                    PageTitle { text: "Keyboard shortcuts"; }
+
+                    Text {
+                        text: Keys.mac ? "As written on macOS." : "On macOS ⌘ takes the place of Ctrl.";
+                        color: Theme.muted-fg;
+                        font-size: Metrics.text-sm;
+                        height: 28px;
+                    }
+
+                    Shortcut { action: "Run statement at cursor or selection"; keys: Keys.run; }
+                    Shortcut { action: "Run whole script"; keys: Keys.run-all + "  ·  F5"; }
+                    Shortcut { action: "Completion"; keys: Keys.complete; }
+                    Shortcut { action: "Format SQL"; keys: Keys.format; }
+                    Shortcut { action: "Find / replace"; keys: Keys.find + "  ·  " + Keys.replace-label; }
+                    Shortcut { action: "New / close query tab"; keys: Keys.new-tab + "  ·  " + Keys.close-tab; }
+                    Shortcut { action: "Open / save script"; keys: Keys.open + "  ·  " + Keys.save; }
+                    Shortcut { action: "Save script as"; keys: Keys.save-as; }
+                    Shortcut { action: "Grid: copy / paste cells"; keys: Keys.copy + "  ·  " + Keys.paste; }
+                    Shortcut { action: "Grid: undo / redo staged edit"; keys: Keys.undo + "  ·  " + Keys.redo; }
+                    Shortcut { action: "Grid: select all cells"; keys: Keys.select-all; }
+                    Shortcut { action: "Grid: clear selected cells"; keys: "Delete"; }
+                    Shortcut { action: "Grid: save staged edits"; keys: Keys.save; }
+                    Shortcut { action: "Grid: extend selection"; keys: "Shift + arrows"; }
+                    Shortcut { action: "Grid: edit cell"; keys: "Enter  ·  F2"; }
+                    Shortcut { action: "Value panel: apply"; keys: Keys.apply; }
+                    Shortcut { action: "Navigator: rename"; keys: "F2"; }
+                    Shortcut { action: "Navigator: edit server or structure"; keys: "F4"; }
+                    Shortcut { action: "Navigator: refresh"; keys: "F5"; }
+                    Shortcut { action: "Navigator: drop"; keys: "Delete"; }
+                    Shortcut { action: "Navigator: copy name"; keys: Keys.copy; }
+                }
+
+                if SettingsFind.query != "" && !root.found: Text {
+                    text: "No setting matches \"" + SettingsFind.query + "\".";
+                    color: Theme.muted-fg;
+                    font-size: Metrics.text-md;
+                    height: 44px;
+                    vertical-alignment: center;
+                }
+
+                if SettingsFind.query == "" && root.section == "about": VerticalLayout {
+                    alignment: start;
+                    spacing: 0px;
+
+                    PageTitle { text: "About"; }
 
                     Row {
                         name: "NusaDB Studio " + root.version;
@@ -268,47 +890,6 @@ export component SettingsView inherits Rectangle {
                     }
                 }
 
-                // A rule between the two columns.
-                Rectangle {
-                    width: 1px;
-                    horizontal-stretch: 0;
-                    background: Theme.border;
-                }
-
-                // ── Keyboard shortcuts ───────────────────────────────────────
-                VerticalLayout {
-                    horizontal-stretch: 1;
-                    alignment: start;
-                    spacing: 0px;
-
-                    Section {
-                        text: "KEYBOARD SHORTCUTS";
-                        height: 20px;
-                    }
-
-                    Text {
-                        text: Keys.mac ? "As written on macOS." : "On macOS ⌘ takes the place of Ctrl.";
-                        color: Theme.muted-fg;
-                        font-size: Metrics.text-sm;
-                        height: 24px;
-                    }
-
-                    Shortcut { action: "Run statement at cursor or selection"; keys: Keys.run; }
-                    Shortcut { action: "Run whole script"; keys: Keys.run-all + "  ·  F5"; }
-                    Shortcut { action: "Completion"; keys: Keys.complete; }
-                    Shortcut { action: "Format SQL"; keys: Keys.format; }
-                    Shortcut { action: "Find / replace"; keys: Keys.find + "  ·  " + Keys.replace-label; }
-                    Shortcut { action: "New / close query tab"; keys: Keys.new-tab + "  ·  " + Keys.close-tab; }
-                    Shortcut { action: "Open / save script"; keys: Keys.open + "  ·  " + Keys.save; }
-                    Shortcut { action: "Save script as"; keys: Keys.save-as; }
-                    Shortcut { action: "Grid: copy / paste cells"; keys: Keys.copy + "  ·  " + Keys.paste; }
-                    Shortcut { action: "Grid: undo / redo staged edit"; keys: Keys.undo + "  ·  " + Keys.redo; }
-                    Shortcut { action: "Grid: select all cells"; keys: Keys.select-all; }
-                    Shortcut { action: "Grid: clear selected cells"; keys: "Delete"; }
-                    Shortcut { action: "Grid: save staged edits"; keys: Keys.save; }
-                    Shortcut { action: "Grid: extend selection"; keys: "Shift + arrows"; }
-                    Shortcut { action: "Grid: edit cell"; keys: "Enter  ·  F2"; }
-                    Shortcut { action: "Value panel: apply"; keys: Keys.apply; }
                 }
             }
         }

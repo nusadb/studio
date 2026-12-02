@@ -7,6 +7,195 @@ use super::{AppWindow, Controller, Pending, action, on_ui};
 use crate::backend::{ObjectKind, StatementOutcome, quote_ident};
 use crate::tree::Node;
 
+/// The whole menu of a folder or of an entry inside an object (a column, an index …): what
+/// fits that level, `-` between groups. `None` for the levels with a menu of their own.
+pub(super) fn sub_menu(node: &Node) -> Option<Vec<&'static str>> {
+    use action as a;
+    Some(match node {
+        Node::Folder { part, .. } => match part.as_str() {
+            "databases" => vec![a::NEW_DATABASE, "-", a::REFRESH],
+            "administer" => vec![a::MONITOR],
+            "sysinfo" => vec![a::SERVER_INFO],
+            "schemas" => vec![a::NEW_SCHEMA, "-", a::REFRESH],
+            "roles" => vec![a::SECURITY],
+            _ => return None,
+        },
+        Node::Part { part, .. } => match part.as_str() {
+            "columns" => vec![a::ADD_COLUMN, a::COPY_COLUMNS, "-", a::REFRESH],
+            "constraints" | "fks" | "indexes" => {
+                vec![a::EDIT_STRUCTURE, a::SHOW_DDL, "-", a::REFRESH]
+            },
+            "triggers" => vec![a::SHOW_DDL, "-", a::REFRESH],
+            "policies" => vec![a::TABLE_SECURITY, "-", a::REFRESH],
+            _ => vec![a::REFRESH],
+        },
+        Node::Role { .. } => vec![a::SECURITY, "-", a::COPY_NAME],
+        Node::Item { .. } if node.stands_for().is_some() => return None,
+        Node::Item { part, .. } => {
+            let mut out = match part.as_str() {
+                "columns" => vec![a::QUERY_TABLE, a::EDIT_STRUCTURE],
+                "triggers" => vec![a::SHOW_DDL],
+                "policies" => vec![a::TABLE_SECURITY],
+                _ => vec![a::EDIT_STRUCTURE, a::SHOW_DDL],
+            };
+            out.extend(["-", a::COPY_NAME, "-", a::DROP]);
+            out
+        },
+        _ => return None,
+    })
+}
+
+/// A navigator menu with its submenus folded in.
+pub(super) struct GroupedMenu {
+    /// Top-level entries in order (`-` between groups), and whether each opens a submenu.
+    pub top: Vec<(String, bool)>,
+    /// Submenu entries: parent label, entry.
+    pub children: Vec<(String, String)>,
+}
+
+/// Fold `flat` (groups separated by `-`) into submenus: "SQL Editor" and "Create"
+/// submenus first, the object's own actions, a "Tools" submenu, then copy, refresh and the
+/// destructive entries. A submenu is only made of two entries or more; one stays flat.
+pub(super) fn group_menu(flat: &[String]) -> GroupedMenu {
+    use super::maint_view::label as m;
+    use action as a;
+    let families: [(&str, &[&str]); 3] = [
+        (
+            "SQL Editor",
+            &[
+                a::NEW_QUERY,
+                a::QUERY_TABLE,
+                a::SHOW_DDL,
+                a::OPEN_DEFINITION,
+            ],
+        ),
+        (
+            "Create",
+            &[
+                a::NEW_DATABASE,
+                a::NEW_SCHEMA,
+                a::NEW_TABLE,
+                a::NEW_VIEW,
+                a::ADD_COLUMN,
+                a::DUPLICATE,
+            ],
+        ),
+        (
+            "Tools",
+            &[
+                m::ANALYZE,
+                m::VACUUM,
+                m::REINDEX,
+                m::ANALYZE_ALL,
+                m::VACUUM_ALL,
+                m::REINDEX_DATABASE,
+                m::REINDEX_SCHEMA,
+                m::CHECKPOINT,
+                a::COMPARE,
+                a::EXPORT_SQL,
+                a::IMPORT,
+                a::REFRESH_MATVIEW,
+            ],
+        ),
+    ];
+    let mut children = Vec::new();
+    let mut folded: Vec<&str> = Vec::new();
+    let mut made = Vec::new();
+    for (parent, members) in families {
+        let present: Vec<&String> = flat
+            .iter()
+            .filter(|l| members.contains(&l.as_str()))
+            .collect();
+        if present.len() >= 2 {
+            made.push(parent);
+            for l in present {
+                folded.push(l.as_str());
+                children.push((parent.to_owned(), l.clone()));
+            }
+        }
+    }
+    // The flat groups, without what went into submenus.
+    let mut groups: Vec<Vec<String>> = vec![Vec::new()];
+    for l in flat {
+        if l == "-" {
+            groups.push(Vec::new());
+        } else if !folded.contains(&l.as_str())
+            && let Some(g) = groups.last_mut()
+        {
+            g.push(l.clone());
+        }
+    }
+    groups.retain(|g| !g.is_empty());
+    let mut ordered: Vec<Vec<(String, bool)>> = Vec::new();
+    let head: Vec<(String, bool)> = made
+        .iter()
+        .filter(|p| **p != "Tools")
+        .map(|p| ((*p).to_owned(), true))
+        .collect();
+    if !head.is_empty() {
+        ordered.push(head);
+    }
+    let last = groups.pop();
+    ordered.extend(
+        groups
+            .into_iter()
+            .map(|g| g.into_iter().map(|l| (l, false)).collect()),
+    );
+    if made.contains(&"Tools") {
+        ordered.push(vec![("Tools".to_owned(), true)]);
+    }
+    if let Some(g) = last {
+        ordered.push(g.into_iter().map(|l| (l, false)).collect());
+    }
+    let mut top = Vec::new();
+    for g in ordered {
+        if !top.is_empty() {
+            top.push(("-".to_owned(), false));
+        }
+        top.extend(g);
+    }
+    GroupedMenu { top, children }
+}
+
+/// DROP for an entry inside a table, with what it removes.
+fn item_drop(node: &Node) -> Option<(String, String)> {
+    let Node::Item {
+        schema,
+        name,
+        part,
+        item,
+        ..
+    } = node
+    else {
+        return None;
+    };
+    let table = format!("{}.{}", quote_ident(schema), quote_ident(name));
+    let it = quote_ident(item);
+    Some(match part.as_str() {
+        "columns" => (
+            format!("ALTER TABLE {table} DROP COLUMN {it}"),
+            format!("Removes the column {item} and its values from every row."),
+        ),
+        "constraints" | "fks" => (
+            format!("ALTER TABLE {table} DROP CONSTRAINT {it}"),
+            format!("Removes the constraint {item}; the data stays."),
+        ),
+        "indexes" => (
+            format!("DROP INDEX {}.{it}", quote_ident(schema)),
+            format!("Removes the index {item}; the data stays."),
+        ),
+        "triggers" => (
+            format!("DROP TRIGGER {it} ON {table}"),
+            format!("Removes the trigger {item}."),
+        ),
+        "policies" => (
+            format!("DROP POLICY {it} ON {table}"),
+            format!("Removes the policy {item}."),
+        ),
+        _ => return None,
+    })
+}
+
 /// Creating and reshaping entries, shown with the object's own actions at the top of the menu.
 pub(super) fn creating(node: &Node) -> Vec<&'static str> {
     match node {
@@ -36,7 +225,7 @@ pub(super) fn offered(node: &Node) -> Vec<&'static str> {
             }
             out
         },
-        Node::Server(_) => vec![action::COPY_NAME, action::REFRESH],
+        Node::Server(_) => vec![action::COPY_NAME, action::REFRESH, action::REMOVE_SERVER],
         Node::Database { .. } | Node::Schema { .. } => vec![
             action::EXPORT_SQL,
             action::COPY_NAME,
@@ -44,6 +233,9 @@ pub(super) fn offered(node: &Node) -> Vec<&'static str> {
             action::DROP,
         ],
         Node::Group { .. } => vec![action::REFRESH],
+        Node::Folder { .. } | Node::Role { .. } | Node::Part { .. } | Node::Item { .. } => {
+            Vec::new()
+        },
     }
 }
 
@@ -54,6 +246,14 @@ pub(super) enum Prompt {
     NewSchema(u32, String),
     RenameTable(Node),
     Duplicate(Node),
+    /// Save the editor's SQL to favourites under a name.
+    Favourite(String),
+    /// A query parameter: the script, every name in it, the values given so far.
+    Param {
+        statements: Vec<String>,
+        names: Vec<String>,
+        values: Vec<(String, String)>,
+    },
 }
 
 /// What DROP calls the object, for the kinds Studio offers to drop.
@@ -94,7 +294,9 @@ impl Controller {
                         .get(node.server())
                         .map(|p| p.name.clone())
                         .unwrap_or_default(),
-                    Node::Group { .. } => return true,
+                    Node::Item { item, .. } => quote_ident(item),
+                    Node::Role { role, .. } => quote_ident(role),
+                    Node::Group { .. } | Node::Folder { .. } | Node::Part { .. } => return true,
                 };
                 window.invoke_copy_text(text.as_str().into());
                 self.toast(window, &format!("Copied {text}"), false);
@@ -180,6 +382,20 @@ impl Controller {
     }
 
     fn object_destroy(&self, window: &AppWindow, node: &Node, label: &str) {
+        if let Some((statement, reason)) = item_drop(node) {
+            let item = match node {
+                Node::Item { item, .. } => item.clone(),
+                _ => String::new(),
+            };
+            self.ask(
+                window,
+                Pending::Destroy(node.clone(), statement.clone()),
+                &format!("Drop {item}?"),
+                &[reason, statement],
+                "Drop",
+            );
+            return;
+        }
         match node {
             Node::Database { database, .. } => {
                 let statement = format!("DROP DATABASE {}", quote_ident(database));
@@ -300,6 +516,7 @@ impl Controller {
                         }),
                     };
                     let name = match &node {
+                        Node::Item { item, .. } => item.clone(),
                         Node::Object { name, .. } => name.clone(),
                         Node::Schema { schema, .. } => schema.clone(),
                         Node::Database { database, .. } => database.clone(),
@@ -372,6 +589,14 @@ impl Controller {
         check: &str,
         accept: &str,
     ) {
+        window.set_prompt_label(
+            if matches!(prompt, Prompt::Param { .. }) {
+                "Value"
+            } else {
+                "Name"
+            }
+            .into(),
+        );
         self.prompt.replace(Some(prompt));
         window.set_prompt_title(title.into());
         window.set_prompt_subtitle(subtitle.into());
@@ -381,6 +606,75 @@ impl Controller {
         window.set_prompt_accept_label(accept.into());
         window.set_prompt_error(SharedString::new());
         window.set_prompt_open(true);
+    }
+
+    /// Ask for a name, then keep the editor's SQL in favourites.
+    pub(super) fn favourite_save(&self, window: &AppWindow) {
+        let sql = self.sql.borrow().trim().to_owned();
+        if sql.is_empty() {
+            self.toast(window, "The editor is empty.", true);
+            return;
+        }
+        let title = self
+            .tabs
+            .borrow()
+            .iter()
+            .find(|t| t.id == self.active_tab.get())
+            .map(|t| t.title.clone())
+            .unwrap_or_default();
+        self.prompt_open(
+            window,
+            Prompt::Favourite(sql),
+            "Save to favourites",
+            "Open it again from the search box (Ctrl+K). A name that exists already is replaced.",
+            &title,
+            "",
+            "Save",
+        );
+    }
+
+    /// Ask for the next query parameter, or run the script once every one has a value.
+    pub(super) fn ask_params(
+        &self,
+        window: &AppWindow,
+        statements: Vec<String>,
+        names: Vec<String>,
+        values: Vec<(String, String)>,
+    ) {
+        if values.len() >= names.len() {
+            let bound: Vec<String> = statements
+                .iter()
+                .map(|s| crate::params::bind(s, &values))
+                .collect();
+            self.run_checked(window, bound);
+            return;
+        }
+        let name = names[values.len()].clone();
+        let last = self
+            .param_values
+            .borrow()
+            .get(&name)
+            .cloned()
+            .unwrap_or_default();
+        let values_left = names.len() - values.len();
+        let step = if names.len() > 1 {
+            format!(" ({} of {})", values.len() + 1, names.len())
+        } else {
+            String::new()
+        };
+        self.prompt_open(
+            window,
+            Prompt::Param {
+                statements,
+                names,
+                values,
+            },
+            &format!("Value for :{name}{step}"),
+            "Numbers, NULL, true and false go in as they are; other text is quoted for you.",
+            &last,
+            "",
+            if values_left > 1 { "Next" } else { "Run" },
+        );
     }
 
     pub(super) fn prompt_cancel(&self, window: &AppWindow) {
@@ -393,6 +687,34 @@ impl Controller {
         let Some(prompt) = self.prompt.borrow().clone() else {
             return;
         };
+        if let Prompt::Favourite(sql) = &prompt {
+            let name = window.get_prompt_value().trim().to_owned();
+            if name.is_empty() {
+                window.set_prompt_error("Give it a name.".into());
+                return;
+            }
+            self.prompt.replace(None);
+            window.set_prompt_open(false);
+            self.favourite_add(window, &name, sql);
+            return;
+        }
+        if let Prompt::Param {
+            statements,
+            names,
+            mut values,
+        } = prompt
+        {
+            let value = window.get_prompt_value().to_string();
+            let name = names[values.len()].clone();
+            self.param_values
+                .borrow_mut()
+                .insert(name.clone(), value.clone());
+            values.push((name, value));
+            self.prompt.replace(None);
+            window.set_prompt_open(false);
+            self.ask_params(window, statements, names, values);
+            return;
+        }
         let value = window.get_prompt_value().trim().to_owned();
         if value.is_empty() {
             window.set_prompt_error("Give it a name.".into());
@@ -497,7 +819,7 @@ impl Controller {
                             c.backend
                                 .run(rollback, vec!["ROLLBACK".to_owned()], Box::new(|_| {}));
                         }
-                        // NusaDB copies constraint names verbatim on LIKE (engine finding 20).
+                        // NusaDB before 0.1.0-beta.19 copies constraint names verbatim on LIKE.
                         let message = match clashing_index(&message) {
                             Some(index) if done.starts_with("Created ") => {
                                 if index.starts_with(&format!("{new_name}_")) {
@@ -547,5 +869,64 @@ mod tests {
             Some("zz_b_pkey")
         );
         assert_eq!(clashing_index("table not found: x"), None);
+    }
+}
+
+#[cfg(test)]
+mod menu_tests {
+    use super::group_menu;
+
+    fn flat(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_database_menu_folds_into_sql_editor_create_and_tools() {
+        let menu = flat(&[
+            "New query here",
+            "New table…",
+            "ER diagram",
+            "-",
+            "New schema…",
+            "-",
+            "Analyze all tables",
+            "Vacuum all tables",
+            "-",
+            "Export as SQL…",
+            "Copy name",
+            "Refresh",
+            "Drop…",
+        ]);
+        let g = group_menu(&menu);
+        let top: Vec<&str> = g.top.iter().map(|(l, _)| l.as_str()).collect();
+        assert_eq!(
+            top,
+            [
+                "Create",
+                "-",
+                "New query here",
+                "ER diagram",
+                "-",
+                "Tools",
+                "-",
+                "Copy name",
+                "Refresh",
+                "Drop…"
+            ]
+        );
+        assert!(g.top[0].1, "Create opens a submenu");
+        assert!(
+            g.children
+                .iter()
+                .any(|(p, l)| p == "Tools" && l == "Export as SQL…")
+        );
+        assert_eq!(g.children.iter().filter(|(p, _)| p == "Create").count(), 2);
+    }
+
+    #[test]
+    fn a_single_entry_stays_flat() {
+        let g = group_menu(&flat(&["Browse data", "Query in editor", "-", "Copy name"]));
+        assert!(g.children.is_empty());
+        assert_eq!(g.top.len(), 4);
     }
 }

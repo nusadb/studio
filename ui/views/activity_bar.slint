@@ -121,6 +121,16 @@ export component ActivityBar inherits Rectangle {
         }
 
         RailButton {
+            icon: "branch";
+            label: "Compare";
+            screen: "compare";
+            active-screen: root.screen;
+            picked => {
+                root.pick("compare");
+            }
+        }
+
+        RailButton {
             icon: "chart";
             label: "Monitor";
             screen: "monitor";

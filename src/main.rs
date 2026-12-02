@@ -28,7 +28,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod backend;
+mod binary;
 mod chart;
+mod compare;
 mod complete;
 mod controller;
 mod ddl;
@@ -42,22 +44,29 @@ mod import;
 mod keychain;
 mod metrics;
 mod model;
+mod params;
 mod pca;
 mod pivot;
+mod prefs;
 mod probe;
 mod profile;
 mod result_source;
 mod risk;
 mod security;
+mod session;
 mod settings;
+mod settings_ui;
+mod sheet;
 mod sql_format;
 mod sql_highlight;
 mod sql_split;
 mod stats;
 mod store;
 mod tree;
+mod tunnel;
 mod ui;
 mod vector;
+mod window_place;
 
 use std::rc::Rc;
 
@@ -72,7 +81,14 @@ use crate::probe::{ConnectionProbe, UnavailableProbe};
 use crate::store::ServerStore;
 
 fn main() -> Result<(), slint::PlatformError> {
+    // Started by ssh as SSH_ASKPASS for a tunnel: answer with the password and stop.
+    if let Ok(password) = std::env::var(tunnel::ASKPASS_ENV) {
+        println!("{password}");
+        return Ok(());
+    }
+    window_place::install();
     let window = ui::AppWindow::new()?;
+    window_place::centre(&window);
     {
         // Shortcuts and their labels follow the platform: ⌘ on a Mac, Ctrl elsewhere.
         // NUSADB_STUDIO_PLATFORM=mac shows the Mac set on another system (for testing).
@@ -113,21 +129,12 @@ fn main() -> Result<(), slint::PlatformError> {
 
     // Preferences: light theme and the other defaults unless the user changed them.
     let settings_path = path.as_deref().map(settings::path_beside);
+    let tabs_path = path.as_deref().map(session::path_beside);
     let chosen = settings_path
         .as_deref()
         .map(settings::load)
         .unwrap_or_default();
-    window.global::<ui::Theme>().set_dark(chosen.dark);
-    #[allow(clippy::cast_precision_loss)]
-    window
-        .global::<ui::Metrics>()
-        .set_text_code(chosen.editor_font as f32);
-    window.set_setting_page_size(i32::try_from(chosen.page_size).unwrap_or(200));
-    window.set_setting_details(chosen.details_panel);
-    window.set_inspector_visible(chosen.details_panel);
-    window.set_setting_result_rows(i32::try_from(chosen.result_rows).unwrap_or(1_000));
-    window.set_setting_history(i32::try_from(chosen.history).unwrap_or(100));
-    window.set_editor_share(chosen.editor_share);
+    settings_ui::show(&window, &chosen);
     window.set_about_version(env!("CARGO_PKG_VERSION").into());
     window.set_about_driver(env!("NUSADB_DRIVER_VERSION").into());
     window.set_about_folder(
@@ -141,23 +148,21 @@ fn main() -> Result<(), slint::PlatformError> {
     let controller = Rc::new(Controller::new(store, path, probe, backend));
     controller.set_page_size(chosen.page_size);
     controller.set_limits(chosen.result_rows, chosen.history);
+    controller.tree_options(&window, chosen.show_system, chosen.column_types);
+    controller.load_pins();
+    let exit_path = settings_path.clone();
     {
         // Every change is saved at once, from what the window shows.
         let weak = window.as_weak();
         let handler = Rc::clone(&controller);
         let save = Rc::new(move || {
             let Some(w) = weak.upgrade() else { return };
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let current = settings::Settings {
-                dark: w.global::<ui::Theme>().get_dark(),
-                editor_font: w.global::<ui::Metrics>().get_text_code().round() as u32,
-                page_size: usize::try_from(w.get_setting_page_size()).unwrap_or(200),
-                details_panel: w.get_setting_details(),
-                result_rows: usize::try_from(w.get_setting_result_rows()).unwrap_or(1_000),
-                history: usize::try_from(w.get_setting_history()).unwrap_or(100),
-                editor_share: w.get_editor_share(),
+            let mut current = settings_ui::read(&w);
+            if let Some((server, database)) = handler.last_target() {
+                current.last_server = Some(server);
+                current.last_database = database;
             }
-            .sane();
+            handler.tree_options(&w, current.show_system, current.column_types);
             w.set_inspector_visible(current.details_panel);
             handler.set_page_size(current.page_size);
             handler.set_limits(current.result_rows, current.history);
@@ -169,9 +174,52 @@ fn main() -> Result<(), slint::PlatformError> {
         window.on_theme_changed(move |_| on_theme());
         let on_split = Rc::clone(&save);
         window.on_split_moved(move |_| on_split());
-        window.on_settings_changed(move || save());
+        let on_change = Rc::clone(&save);
+        window.on_settings_changed(move || on_change());
+        // Restore defaults: every preference back to its first-start value, then saved.
+        let weak = window.as_weak();
+        let told = Rc::clone(&controller);
+        window.on_settings_restore(move || {
+            let Some(w) = weak.upgrade() else { return };
+            settings_ui::show(&w, &settings::Settings::default());
+            save();
+            told.notify(&w, "Every setting is back to its default.");
+        });
+        window
+            .global::<ui::SettingsFind>()
+            .on_hit(|text, query| settings_ui::hit(text.as_str(), query.as_str()));
     }
-    controller::install(&window, controller);
+    controller::install(&window, Rc::clone(&controller));
 
-    window.run()
+    if chosen.reopen_last
+        && let Some(server) = chosen.last_server
+        && !chosen.last_database.is_empty()
+    {
+        controller.reopen(&window, server, &chosen.last_database);
+    }
+    if chosen.restore_tabs
+        && let Some(p) = tabs_path.as_deref()
+    {
+        controller.restore_session(&window, session::load(p));
+    }
+    let outcome = window.run();
+    // Remember the open tabs and where the session ended, for the next start.
+    if let Some(p) = tabs_path.as_deref() {
+        session::save(p, &controller.session(&window));
+    }
+    if let Some(p) = exit_path.as_deref() {
+        let mut last = settings::load(p);
+        last.last_server = controller.last_target().map(|(s, _)| s);
+        last.last_database = controller.last_target().map(|(_, d)| d).unwrap_or_default();
+        settings::save(p, &last);
+    }
+    // Closing Studio ends the process at once. Settings, servers and history are written as they
+    // change, so nothing is pending; but a connection still being opened (a host that does not
+    // answer) or a query still running would otherwise hold the runtime's threads, and Studio
+    // would linger in the task manager with no window.
+    if let Err(error) = &outcome {
+        eprintln!("NusaDB Studio: {error}");
+    }
+    tunnel::close_all();
+    std::process::exit(i32::from(outcome.is_err()));
 }
