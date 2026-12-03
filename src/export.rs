@@ -23,6 +23,8 @@ pub enum Format {
     Tsv,
     /// A Markdown table, for a report, a wiki or an issue.
     Markdown,
+    /// Apache Parquet, typed and Snappy-compressed, for pandas, Spark and Polars.
+    Parquet,
 }
 
 impl Format {
@@ -40,6 +42,7 @@ impl Format {
             },
             Some(ext) if ext.eq_ignore_ascii_case("tsv") => Self::Tsv,
             Some(ext) if ext.eq_ignore_ascii_case("md") => Self::Markdown,
+            Some(ext) if ext.eq_ignore_ascii_case("parquet") => Self::Parquet,
             _ => Self::Csv,
         }
     }
@@ -121,7 +124,7 @@ impl<W: Write> Writer<W> {
                 )?;
                 writeln!(out, "|{}", " --- |".repeat(columns.len()))?;
             },
-            Format::Xlsx | Format::Jsonl => {},
+            Format::Xlsx | Format::Jsonl | Format::Parquet => {},
         }
         Ok(Self {
             out,
@@ -228,6 +231,7 @@ impl<W: Write> Writer<W> {
                     self.table
                 )?;
             },
+            Format::Parquet => self.held.push(values.to_vec()),
             Format::Xlsx => {
                 if self.held.len() >= XLSX_MAX_ROWS {
                     return Err(io::Error::other(format!(
@@ -249,6 +253,11 @@ impl<W: Write> Writer<W> {
     pub fn finish(mut self) -> io::Result<usize> {
         if self.format == Format::Xlsx {
             let bytes = xlsx(&self.columns, &self.types, &self.held).map_err(io::Error::other)?;
+            self.out.write_all(&bytes)?;
+        }
+        if self.format == Format::Parquet {
+            let bytes =
+                parquet(&self.columns, &self.types, &self.held).map_err(io::Error::other)?;
             self.out.write_all(&bytes)?;
         }
         if self.format == Format::Json {
@@ -282,6 +291,127 @@ fn sql_literal(value: Option<&str>, kind: &str) -> String {
         Some(v) if numeric(kind) && !v.is_empty() && v.parse::<f64>().is_ok() => v.to_owned(),
         Some(v) => format!("'{}'", v.replace('\'', "''")),
     }
+}
+
+/// How a column is stored in Parquet: by its type, when every value of it fits.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stored {
+    Int,
+    Double,
+    Bool,
+    Text,
+}
+
+fn stored(kind: &str, rows: &[Vec<Option<String>>], c: usize) -> Stored {
+    let values = || {
+        rows.iter()
+            .filter_map(|r| r.get(c).and_then(Option::as_deref))
+    };
+    let wanted = match kind {
+        "int" => Stored::Int,
+        "float" | "numeric" => Stored::Double,
+        "bool" => Stored::Bool,
+        _ => return Stored::Text,
+    };
+    let fits = match wanted {
+        Stored::Int => values().all(|v| v.parse::<i64>().is_ok()),
+        Stored::Double => values().all(|v| v.parse::<f64>().is_ok()),
+        Stored::Bool => values().all(|v| matches!(v, "true" | "false" | "t" | "f")),
+        Stored::Text => true,
+    };
+    if fits { wanted } else { Stored::Text }
+}
+
+/// A Parquet file of `rows`: integers as INT64, floats and numerics as DOUBLE, booleans as
+/// BOOLEAN, everything else as UTF-8 strings; every column nullable.
+fn parquet(
+    columns: &[String],
+    types: &[String],
+    rows: &[Vec<Option<String>>],
+) -> Result<Vec<u8>, parquet::errors::ParquetError> {
+    use parquet::basic::{Compression, LogicalType, Repetition, Type as Physical};
+    use parquet::data_type::{BoolType, ByteArray, ByteArrayType, DoubleType, Int64Type};
+    use parquet::file::properties::WriterProperties;
+    use parquet::file::writer::SerializedFileWriter;
+    use parquet::schema::types::Type;
+    use std::sync::Arc;
+
+    let kinds: Vec<Stored> = (0..columns.len())
+        .map(|c| stored(types.get(c).map_or("", String::as_str), rows, c))
+        .collect();
+    let fields = columns
+        .iter()
+        .zip(&kinds)
+        .map(|(name, kind)| {
+            let (physical, logical) = match kind {
+                Stored::Int => (Physical::INT64, None),
+                Stored::Double => (Physical::DOUBLE, None),
+                Stored::Bool => (Physical::BOOLEAN, None),
+                Stored::Text => (Physical::BYTE_ARRAY, Some(LogicalType::String)),
+            };
+            Type::primitive_type_builder(name, physical)
+                .with_repetition(Repetition::OPTIONAL)
+                .with_logical_type(logical)
+                .build()
+                .map(Arc::new)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let schema = Arc::new(
+        Type::group_type_builder("schema")
+            .with_fields(fields)
+            .build()?,
+    );
+    let props = Arc::new(
+        WriterProperties::builder()
+            .set_compression(Compression::SNAPPY)
+            .build(),
+    );
+    let mut buf = Vec::new();
+    let mut writer = SerializedFileWriter::new(&mut buf, schema, props)?;
+    for group in rows
+        .chunks(100_000)
+        .chain(rows.is_empty().then_some(&rows[..0]))
+    {
+        let mut rg = writer.next_row_group()?;
+        let mut c = 0;
+        while let Some(mut col) = rg.next_column()? {
+            let cells: Vec<Option<&str>> = group
+                .iter()
+                .map(|r| r.get(c).and_then(Option::as_deref))
+                .collect();
+            let defs: Vec<i16> = cells.iter().map(|v| i16::from(v.is_some())).collect();
+            let present = cells.iter().flatten();
+            match kinds.get(c).copied().unwrap_or(Stored::Text) {
+                Stored::Int => {
+                    let values: Vec<i64> = present.filter_map(|v| v.parse().ok()).collect();
+                    col.typed::<Int64Type>()
+                        .write_batch(&values, Some(&defs), None)?;
+                },
+                Stored::Double => {
+                    let values: Vec<f64> = present.filter_map(|v| v.parse().ok()).collect();
+                    col.typed::<DoubleType>()
+                        .write_batch(&values, Some(&defs), None)?;
+                },
+                Stored::Bool => {
+                    let values: Vec<bool> = present.map(|v| matches!(*v, "true" | "t")).collect();
+                    col.typed::<BoolType>()
+                        .write_batch(&values, Some(&defs), None)?;
+                },
+                Stored::Text => {
+                    let values: Vec<ByteArray> = present
+                        .map(|v| ByteArray::from(v.as_bytes().to_vec()))
+                        .collect();
+                    col.typed::<ByteArrayType>()
+                        .write_batch(&values, Some(&defs), None)?;
+                },
+            }
+            col.close()?;
+            c += 1;
+        }
+        rg.close()?;
+    }
+    writer.close()?;
+    Ok(buf)
 }
 
 /// An Excel workbook of one sheet holding `rows`.
@@ -529,5 +659,55 @@ mod tests {
             Format::Csv
         );
         assert_eq!(Format::from_path(std::path::Path::new("a")), Format::Csv);
+    }
+
+    #[test]
+    fn a_parquet_export_is_a_typed_parquet_file() {
+        use parquet::file::reader::{FileReader, SerializedFileReader};
+        let columns = vec![
+            "id".to_owned(),
+            "price".to_owned(),
+            "ok".to_owned(),
+            "name".to_owned(),
+        ];
+        let types = vec![
+            "int".to_owned(),
+            "numeric".to_owned(),
+            "bool".to_owned(),
+            "text".to_owned(),
+        ];
+        let rows = vec![
+            vec![
+                Some("1".into()),
+                Some("2.5".into()),
+                Some("t".into()),
+                Some("Sari".into()),
+            ],
+            vec![Some("2".into()), None, Some("f".into()), None],
+        ];
+        let bytes = to_bytes(Format::Parquet, &columns, &types, &rows, String::new());
+        assert!(bytes.starts_with(b"PAR1"));
+        let path = std::env::temp_dir().join("nusadb-studio-test.parquet");
+        std::fs::write(&path, &bytes).unwrap();
+        let reader = SerializedFileReader::new(std::fs::File::open(&path).unwrap()).unwrap();
+        let meta = reader.metadata();
+        assert_eq!(meta.file_metadata().num_rows(), 2);
+        let schema = meta.file_metadata().schema_descr();
+        assert_eq!(
+            schema.column(0).physical_type(),
+            parquet::basic::Type::INT64
+        );
+        assert_eq!(
+            schema.column(1).physical_type(),
+            parquet::basic::Type::DOUBLE
+        );
+        assert_eq!(
+            schema.column(2).physical_type(),
+            parquet::basic::Type::BOOLEAN
+        );
+        assert_eq!(
+            schema.column(3).physical_type(),
+            parquet::basic::Type::BYTE_ARRAY
+        );
     }
 }

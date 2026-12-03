@@ -4,7 +4,7 @@
 use slint::{ComponentHandle, SharedString};
 
 use super::{AppWindow, Controller, Pending, action, on_ui};
-use crate::backend::{ObjectKind, StatementOutcome, quote_ident};
+use crate::backend::{ObjectInfo, ObjectKind, StatementOutcome, quote_ident};
 use crate::tree::Node;
 
 /// The whole menu of a folder or of an entry inside an object (a column, an index …): what
@@ -17,7 +17,7 @@ pub(super) fn sub_menu(node: &Node) -> Option<Vec<&'static str>> {
             "administer" => vec![a::MONITOR],
             "sysinfo" => vec![a::SERVER_INFO],
             "schemas" => vec![a::NEW_SCHEMA, "-", a::REFRESH],
-            "roles" => vec![a::SECURITY],
+            "roles" => vec![a::NEW_ROLE, a::SECURITY, "-", a::REFRESH],
             _ => return None,
         },
         Node::Part { part, .. } => match part.as_str() {
@@ -29,11 +29,11 @@ pub(super) fn sub_menu(node: &Node) -> Option<Vec<&'static str>> {
             "policies" => vec![a::TABLE_SECURITY, "-", a::REFRESH],
             _ => vec![a::REFRESH],
         },
-        Node::Role { .. } => vec![a::SECURITY, "-", a::COPY_NAME],
+        Node::Role { .. } => vec![a::SECURITY, "-", a::COPY_NAME, "-", a::DROP],
         Node::Item { .. } if node.stands_for().is_some() => return None,
         Node::Item { part, .. } => {
             let mut out = match part.as_str() {
-                "columns" => vec![a::QUERY_TABLE, a::EDIT_STRUCTURE],
+                "columns" => vec![a::QUERY_TABLE, a::EDIT_STRUCTURE, a::RENAME],
                 "triggers" => vec![a::SHOW_DDL],
                 "policies" => vec![a::TABLE_SECURITY],
                 _ => vec![a::EDIT_STRUCTURE, a::SHOW_DDL],
@@ -55,11 +55,12 @@ pub(super) struct GroupedMenu {
 
 /// Fold `flat` (groups separated by `-`) into submenus: "SQL Editor" and "Create"
 /// submenus first, the object's own actions, a "Tools" submenu, then copy, refresh and the
-/// destructive entries. A submenu is only made of two entries or more; one stays flat.
+/// destructive entries. A submenu is only made of two entries or more; one stays flat, except
+/// under Generate SQL, whose entries ("SELECT", "INSERT" …) read only beneath that heading.
 pub(super) fn group_menu(flat: &[String]) -> GroupedMenu {
     use super::maint_view::label as m;
     use action as a;
-    let families: [(&str, &[&str]); 3] = [
+    let families: [(&str, &[&str]); 4] = [
         (
             "SQL Editor",
             &[
@@ -70,12 +71,25 @@ pub(super) fn group_menu(flat: &[String]) -> GroupedMenu {
             ],
         ),
         (
+            "Generate SQL",
+            &[
+                a::GEN_SELECT,
+                a::GEN_INSERT,
+                a::GEN_UPDATE,
+                a::GEN_DELETE,
+                a::GEN_DDL,
+            ],
+        ),
+        (
             "Create",
             &[
                 a::NEW_DATABASE,
                 a::NEW_SCHEMA,
                 a::NEW_TABLE,
                 a::NEW_VIEW,
+                a::NEW_MATVIEW,
+                a::NEW_SEQUENCE,
+                a::NEW_FUNCTION,
                 a::ADD_COLUMN,
                 a::DUPLICATE,
             ],
@@ -92,7 +106,10 @@ pub(super) fn group_menu(flat: &[String]) -> GroupedMenu {
                 m::REINDEX_SCHEMA,
                 m::CHECKPOINT,
                 a::COMPARE,
+                a::TRANSFER,
+                a::EXPORT_DATA,
                 a::EXPORT_SQL,
+                a::RUN_SCRIPT,
                 a::IMPORT,
                 a::REFRESH_MATVIEW,
             ],
@@ -106,7 +123,7 @@ pub(super) fn group_menu(flat: &[String]) -> GroupedMenu {
             .iter()
             .filter(|l| members.contains(&l.as_str()))
             .collect();
-        if present.len() >= 2 {
+        if present.len() >= 2 || (parent == "Generate SQL" && !present.is_empty()) {
             made.push(parent);
             for l in present {
                 folded.push(l.as_str());
@@ -129,18 +146,24 @@ pub(super) fn group_menu(flat: &[String]) -> GroupedMenu {
     let mut ordered: Vec<Vec<(String, bool)>> = Vec::new();
     let head: Vec<(String, bool)> = made
         .iter()
-        .filter(|p| **p != "Tools")
+        .filter(|p| **p != "Tools" && **p != "Generate SQL")
         .map(|p| ((*p).to_owned(), true))
         .collect();
     if !head.is_empty() {
         ordered.push(head);
     }
     let last = groups.pop();
-    ordered.extend(
-        groups
-            .into_iter()
-            .map(|g| g.into_iter().map(|l| (l, false)).collect()),
-    );
+    let mut flat_groups = groups
+        .into_iter()
+        .map(|g| g.into_iter().map(|l| (l, false)).collect::<Vec<_>>());
+    // The object's own first group (Browse data, the default) leads; Generate SQL follows it.
+    if let Some(first) = flat_groups.next() {
+        ordered.push(first);
+    }
+    if made.contains(&"Generate SQL") {
+        ordered.push(vec![("Generate SQL".to_owned(), true)]);
+    }
+    ordered.extend(flat_groups);
     if made.contains(&"Tools") {
         ordered.push(vec![("Tools".to_owned(), true)]);
     }
@@ -157,8 +180,10 @@ pub(super) fn group_menu(flat: &[String]) -> GroupedMenu {
     GroupedMenu { top, children }
 }
 
-/// DROP for an entry inside a table, with what it removes.
-fn item_drop(node: &Node) -> Option<(String, String)> {
+/// DROP for an entry inside a table, with what it removes. `info` is the table's loaded
+/// description: an index that a constraint owns is removed with its constraint, because
+/// NusaDB drops such an index on its own and leaves the table unable to be dropped.
+fn item_drop(node: &Node, info: Option<&ObjectInfo>) -> Option<(String, String)> {
     let Node::Item {
         schema,
         name,
@@ -180,10 +205,30 @@ fn item_drop(node: &Node) -> Option<(String, String)> {
             format!("ALTER TABLE {table} DROP CONSTRAINT {it}"),
             format!("Removes the constraint {item}; the data stays."),
         ),
-        "indexes" => (
-            format!("DROP INDEX {}.{it}", quote_ident(schema)),
-            format!("Removes the index {item}; the data stays."),
-        ),
+        "indexes" => {
+            let owner = info.and_then(|info| {
+                info.constraints.iter().find(|c| {
+                    c.name == *item || (c.kind == "FOREIGN KEY" && item.starts_with(&c.name))
+                })
+            });
+            match owner {
+                Some(c) => (
+                    format!(
+                        "ALTER TABLE {table} DROP CONSTRAINT {}",
+                        quote_ident(&c.name)
+                    ),
+                    format!(
+                        "{item} belongs to the {} {}, so the constraint goes with it; the data stays.",
+                        c.kind.to_lowercase(),
+                        c.name
+                    ),
+                ),
+                None => (
+                    format!("DROP INDEX {}.{it}", quote_ident(schema)),
+                    format!("Removes the index {item}; the data stays."),
+                ),
+            }
+        },
         "triggers" => (
             format!("DROP TRIGGER {it} ON {table}"),
             format!("Removes the trigger {item}."),
@@ -196,18 +241,75 @@ fn item_drop(node: &Node) -> Option<(String, String)> {
     })
 }
 
+/// `name` bare when it reads the same unquoted (lower case letters, digits, `_`), quoted
+/// otherwise: the starting scripts are for people to read and edit.
+fn plain_ident(name: &str) -> String {
+    let plain = name.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+    if plain {
+        name.to_owned()
+    } else {
+        quote_ident(name)
+    }
+}
+
+/// The tab title and the starting script for a "New …" entry in schema `q` (quoted).
+fn create_template(label: &str, q: &str) -> (&'static str, String) {
+    match label {
+        action::NEW_MATVIEW => (
+            "new materialized view",
+            format!(
+                "CREATE MATERIALIZED VIEW {q}.new_matview AS\nSELECT *\nFROM {q}.table_name\nWHERE true;\n\n-- Fill it again later with: REFRESH MATERIALIZED VIEW {q}.new_matview;\n"
+            ),
+        ),
+        action::NEW_SEQUENCE => (
+            "new sequence",
+            format!(
+                "CREATE SEQUENCE {q}.new_sequence\n    START WITH 1\n    INCREMENT BY 1;\n\n-- Next value: SELECT nextval('{q}.new_sequence');\n"
+            ),
+        ),
+        action::NEW_FUNCTION => (
+            "new function",
+            format!(
+                "CREATE FUNCTION {q}.new_function(x integer)\nRETURNS integer\nLANGUAGE sql\nAS $$\n    SELECT x + 1\n$$;\n"
+            ),
+        ),
+        _ => (
+            "new view",
+            format!("CREATE VIEW {q}.new_view AS\nSELECT *\nFROM {q}.table_name\nWHERE true;\n"),
+        ),
+    }
+}
+
 /// Creating and reshaping entries, shown with the object's own actions at the top of the menu.
 pub(super) fn creating(node: &Node) -> Vec<&'static str> {
     match node {
         Node::Server(_) => vec![action::NEW_DATABASE],
         Node::Database { .. } => vec![action::NEW_SCHEMA],
-        Node::Schema { .. } => vec![action::NEW_VIEW],
+        // Materialized views and functions are only made in public: NusaDB does not take another
+        // schema on those statements yet.
+        Node::Schema { schema, .. } if schema == "public" => vec![
+            action::NEW_VIEW,
+            action::NEW_MATVIEW,
+            action::NEW_SEQUENCE,
+            action::NEW_FUNCTION,
+        ],
+        Node::Schema { .. } => vec![action::NEW_VIEW, action::NEW_SEQUENCE],
         // A folder offers to make one more of what it holds.
-        Node::Group { kind, .. } if *kind == ObjectKind::View => vec![action::NEW_VIEW],
-        // NusaDB renames tables only (there is no ALTER VIEW … RENAME).
+        Node::Group { kind, schema, .. } => match kind {
+            ObjectKind::View => vec![action::NEW_VIEW],
+            ObjectKind::Sequence => vec![action::NEW_SEQUENCE],
+            ObjectKind::MaterializedView if schema == "public" => vec![action::NEW_MATVIEW],
+            ObjectKind::Function if schema == "public" => vec![action::NEW_FUNCTION],
+            _ => Vec::new(),
+        },
+        // NusaDB renames tables and materialized views; views and sequences have no RENAME yet.
         Node::Object { kind, .. } if *kind == ObjectKind::Table => {
             vec![action::RENAME, action::DUPLICATE]
         },
+        Node::Object { kind, .. } if *kind == ObjectKind::MaterializedView => vec![action::RENAME],
         _ => Vec::new(),
     }
 }
@@ -216,7 +318,7 @@ pub(super) fn creating(node: &Node) -> Vec<&'static str> {
 pub(super) fn offered(node: &Node) -> Vec<&'static str> {
     match node {
         Node::Object { kind, .. } => {
-            let mut out = vec![action::COPY_NAME];
+            let mut out = vec![action::COPY_NAME, action::REFRESH];
             if *kind == ObjectKind::Table {
                 out.push(action::TRUNCATE);
             }
@@ -228,6 +330,7 @@ pub(super) fn offered(node: &Node) -> Vec<&'static str> {
         Node::Server(_) => vec![action::COPY_NAME, action::REFRESH, action::REMOVE_SERVER],
         Node::Database { .. } | Node::Schema { .. } => vec![
             action::EXPORT_SQL,
+            action::RUN_SCRIPT,
             action::COPY_NAME,
             action::REFRESH,
             action::DROP,
@@ -244,10 +347,15 @@ pub(super) fn offered(node: &Node) -> Vec<&'static str> {
 pub(super) enum Prompt {
     NewDatabase(u32),
     NewSchema(u32, String),
+    NewRole(u32, String),
     RenameTable(Node),
+    /// A query tab's title.
+    RenameTab(u32),
     Duplicate(Node),
     /// Save the editor's SQL to favourites under a name.
     Favourite(String),
+    /// Ctrl+G: move the editor's caret to a line.
+    GoToLine,
     /// A query parameter: the script, every name in it, the values given so far.
     Param {
         statements: Vec<String>,
@@ -263,7 +371,7 @@ fn drop_noun(kind: ObjectKind) -> Option<&'static str> {
         ObjectKind::View => Some("VIEW"),
         ObjectKind::MaterializedView => Some("MATERIALIZED VIEW"),
         ObjectKind::Sequence => Some("SEQUENCE"),
-        _ => None,
+        ObjectKind::Function => Some("FUNCTION"),
     }
 }
 
@@ -303,6 +411,10 @@ impl Controller {
             },
             action::REFRESH => self.refresh_tree(window),
             action::EXPORT_SQL => self.dump_start(window, node),
+            action::RUN_SCRIPT => {
+                let target = node.database().map(|d| (node.server(), d.to_owned()));
+                self.script_pick(window, target);
+            },
             action::TRUNCATE | action::DROP => self.object_destroy(window, node, label),
             action::NEW_DATABASE => self.prompt_open(
                 window,
@@ -313,6 +425,20 @@ impl Controller {
                 "",
                 "Create",
             ),
+            action::NEW_ROLE => {
+                let Some(db) = node.database() else {
+                    return true;
+                };
+                self.prompt_open(
+                    window,
+                    Prompt::NewRole(node.server(), db.to_owned()),
+                    "New role",
+                    &format!("In {db}. Passwords are set in the server's --auth-user list."),
+                    "",
+                    "Can log in",
+                    "Create",
+                );
+            },
             action::NEW_SCHEMA => {
                 let Some(db) = node.database() else {
                     return true;
@@ -327,7 +453,10 @@ impl Controller {
                     "Create",
                 );
             },
-            action::NEW_VIEW => {
+            action::NEW_VIEW
+            | action::NEW_MATVIEW
+            | action::NEW_SEQUENCE
+            | action::NEW_FUNCTION => {
                 if let Node::Schema {
                     server,
                     database,
@@ -341,17 +470,28 @@ impl Controller {
                 } = node
                 {
                     self.set_target(*server, database);
-                    let q = quote_ident(schema);
-                    let sql = format!(
-                        "CREATE VIEW {q}.new_view AS\nSELECT *\nFROM {q}.table_name\nWHERE true;\n"
-                    );
-                    self.new_tab(window, Some("new view"), &sql);
+                    let (title, sql) = create_template(label, &plain_ident(schema));
+                    self.new_tab(window, Some(title), &sql);
                     window.set_screen("workspace".into());
                     self.publish(window);
                 }
             },
             action::RENAME => {
-                if let Node::Object { name, .. } = node {
+                if let Node::Item {
+                    part, item, name, ..
+                } = node
+                    && part == "columns"
+                {
+                    self.prompt_open(
+                        window,
+                        Prompt::RenameTable(node.clone()),
+                        &format!("Rename column {item}"),
+                        &format!("Indexes and constraints on {name} follow the column; queries and views that name it do not."),
+                        item,
+                        "",
+                        "Rename",
+                    );
+                } else if let Node::Object { name, .. } = node {
                     self.prompt_open(
                         window,
                         Prompt::RenameTable(node.clone()),
@@ -382,7 +522,8 @@ impl Controller {
     }
 
     fn object_destroy(&self, window: &AppWindow, node: &Node, label: &str) {
-        if let Some((statement, reason)) = item_drop(node) {
+        let info = self.tree.borrow().info(&node.owner().id()).cloned();
+        if let Some((statement, reason)) = item_drop(node, info.as_ref()) {
             let item = match node {
                 Node::Item { item, .. } => item.clone(),
                 _ => String::new(),
@@ -397,6 +538,21 @@ impl Controller {
             return;
         }
         match node {
+            Node::Role { role, .. } => {
+                let statement = format!("DROP ROLE {}", quote_ident(role));
+                self.ask(
+                    window,
+                    Pending::Destroy(node.clone(), statement.clone()),
+                    &format!("Drop the role {role}?"),
+                    &[
+                        "Removes the role and the privileges granted to it. Tables and rows stay."
+                            .to_owned(),
+                        statement,
+                    ],
+                    "Drop role",
+                );
+                return;
+            },
             Node::Database { database, .. } => {
                 let statement = format!("DROP DATABASE {}", quote_ident(database));
                 self.ask(
@@ -455,7 +611,7 @@ impl Controller {
                 if *kind == ObjectKind::Table {
                     "Removes the table and every row in it.".to_owned()
                 } else {
-                    format!("Removes the {}.", kind.noun())
+                    format!("Removes the {}.", kind.noun().to_lowercase())
                 },
                 "Drop",
             )
@@ -500,7 +656,7 @@ impl Controller {
         };
         let weak = window.as_weak();
         let node = node.clone();
-        let dropping = statement.starts_with("DROP");
+        let dropping = !statement.starts_with("TRUNCATE");
         self.backend.run(
             target,
             vec![statement.to_owned()],
@@ -520,6 +676,7 @@ impl Controller {
                         Node::Object { name, .. } => name.clone(),
                         Node::Schema { schema, .. } => schema.clone(),
                         Node::Database { database, .. } => database.clone(),
+                        Node::Role { role, .. } => role.clone(),
                         _ => String::new(),
                     };
                     if let Some(message) = failure {
@@ -579,7 +736,7 @@ impl Controller {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn prompt_open(
+    pub(super) fn prompt_open(
         &self,
         window: &AppWindow,
         prompt: Prompt,
@@ -590,10 +747,10 @@ impl Controller {
         accept: &str,
     ) {
         window.set_prompt_label(
-            if matches!(prompt, Prompt::Param { .. }) {
-                "Value"
-            } else {
-                "Name"
+            match prompt {
+                Prompt::Param { .. } => "Value",
+                Prompt::GoToLine => "Line",
+                _ => "Name",
             }
             .into(),
         );
@@ -687,6 +844,42 @@ impl Controller {
         let Some(prompt) = self.prompt.borrow().clone() else {
             return;
         };
+        if matches!(prompt, Prompt::GoToLine) {
+            let value = window.get_prompt_value();
+            let mut parts = value.trim().splitn(2, [':', ',']);
+            let line = parts.next().and_then(|l| l.trim().parse::<usize>().ok());
+            let col = parts.next().and_then(|c| c.trim().parse::<usize>().ok());
+            let Some(line) = line.filter(|l| *l > 0) else {
+                window.set_prompt_error("Type a line number, or line:column.".into());
+                return;
+            };
+            self.prompt.replace(None);
+            window.global::<crate::ui::EditorFocus>().set_wanted(true);
+            window.set_prompt_open(false);
+            let at = {
+                let text = self.sql.borrow();
+                let start = crate::editing::line_offset(&text, line);
+                let line_end = text[start..].find('\n').map_or(text.len(), |i| start + i);
+                let col = col.unwrap_or(1).saturating_sub(1);
+                text[start..line_end]
+                    .char_indices()
+                    .nth(col)
+                    .map_or(line_end, |(i, _)| start + i)
+            };
+            self.move_caret_with(window, at, None, true);
+            return;
+        }
+        if let Prompt::RenameTab(id) = prompt {
+            let title = window.get_prompt_value().to_string();
+            if title.trim().is_empty() {
+                window.set_prompt_error("Give it a name.".into());
+                return;
+            }
+            self.prompt.replace(None);
+            window.set_prompt_open(false);
+            self.tab_rename(window, id, &title);
+            return;
+        }
         if let Prompt::Favourite(sql) = &prompt {
             let name = window.get_prompt_value().trim().to_owned();
             if name.is_empty() {
@@ -745,11 +938,48 @@ impl Controller {
                 vec![format!("CREATE SCHEMA {name}")],
                 format!("Created the schema {value}"),
             ),
+            Prompt::NewRole(server, database) => (
+                *server,
+                database.clone(),
+                vec![if with_rows {
+                    format!("CREATE ROLE {name} LOGIN")
+                } else {
+                    format!("CREATE ROLE {name}")
+                }],
+                format!("Created the role {value}"),
+            ),
             Prompt::RenameTable(Node::Object {
                 server,
                 database,
                 schema,
                 name: old,
+                kind,
+            }) => {
+                if value == *old {
+                    return self.prompt_cancel(window);
+                }
+                (
+                    *server,
+                    database.clone(),
+                    vec![format!(
+                        "ALTER {} {}.{} RENAME TO {name}",
+                        if *kind == ObjectKind::MaterializedView {
+                            "MATERIALIZED VIEW"
+                        } else {
+                            "TABLE"
+                        },
+                        quote_ident(schema),
+                        quote_ident(old)
+                    )],
+                    format!("Renamed {old} to {value}"),
+                )
+            },
+            Prompt::RenameTable(Node::Item {
+                server,
+                database,
+                schema,
+                name: table,
+                item: old,
                 ..
             }) => {
                 if value == *old {
@@ -759,11 +989,12 @@ impl Controller {
                     *server,
                     database.clone(),
                     vec![format!(
-                        "ALTER TABLE {}.{} RENAME TO {name}",
+                        "ALTER TABLE {}.{} RENAME COLUMN {} TO {name}",
                         quote_ident(schema),
+                        quote_ident(table),
                         quote_ident(old)
                     )],
-                    format!("Renamed {old} to {value}"),
+                    format!("Renamed the column {old} to {value}"),
                 )
             },
             Prompt::Duplicate(Node::Object {
@@ -860,6 +1091,67 @@ fn clashing_index(message: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_index_a_constraint_owns_is_dropped_with_the_constraint() {
+        use super::item_drop;
+        use crate::backend::{Constraint, ObjectInfo, ObjectKind};
+        use crate::tree::Node;
+        let index = |item: &str| Node::Item {
+            server: 1,
+            database: "db".into(),
+            schema: "public".into(),
+            name: "orders".into(),
+            kind: ObjectKind::Table,
+            part: "indexes".into(),
+            item: item.into(),
+        };
+        let info = ObjectInfo {
+            constraints: vec![Constraint {
+                name: "orders_pkey".into(),
+                kind: "PRIMARY KEY".into(),
+                columns: vec!["id".into()],
+                references: None,
+                on_update: None,
+                on_delete: None,
+                check: None,
+            }],
+            ..ObjectInfo::default()
+        };
+        let (sql, why) = item_drop(&index("orders_pkey"), Some(&info)).unwrap();
+        assert_eq!(
+            sql,
+            "ALTER TABLE \"public\".\"orders\" DROP CONSTRAINT \"orders_pkey\""
+        );
+        assert!(why.contains("primary key"));
+        let (sql, _) = item_drop(&index("ix_amount"), Some(&info)).unwrap();
+        assert_eq!(sql, "DROP INDEX \"public\".\"ix_amount\"");
+    }
+    #[test]
+    fn each_new_entry_starts_its_own_script() {
+        use super::{action, create_template, plain_ident};
+        assert_eq!(plain_ident("public"), "public");
+        assert_eq!(plain_ident("Sales"), "\"Sales\"");
+        assert_eq!(plain_ident("2024"), "\"2024\"");
+        let (title, sql) = create_template(action::NEW_SEQUENCE, "audit");
+        assert_eq!(title, "new sequence");
+        assert!(sql.starts_with("CREATE SEQUENCE audit.new_sequence"));
+        assert!(
+            create_template(action::NEW_FUNCTION, "public")
+                .1
+                .contains("LANGUAGE sql")
+        );
+        assert!(
+            create_template(action::NEW_MATVIEW, "public")
+                .1
+                .starts_with("CREATE MATERIALIZED VIEW public.new_matview")
+        );
+        assert!(
+            create_template(action::NEW_VIEW, "s")
+                .1
+                .starts_with("CREATE VIEW s.new_view")
+        );
+    }
+
     use super::clashing_index;
 
     #[test]

@@ -1,4 +1,5 @@
-import { Theme, Metrics, Prefs, EditorWrap, PaletteStore, DragText } from "../theme.slint";
+import { QuickMenu } from "./quick_menu.slint";
+import { Theme, Metrics, Prefs, EditorWrap, PaletteStore, DragText, EditorFocus } from "../theme.slint";
 import { SqlLayer, CompletionRow } from "../models.slint";
 import { Icon } from "icon.slint";
 import { Keys } from "../keys.slint";
@@ -72,6 +73,12 @@ export component SqlEditor inherits Rectangle {
     // Find (Ctrl+F), find-and-replace (Ctrl+H), format (Ctrl+Shift+F).
     callback find(bool);
     callback format();
+    // A line-editing command (src/editing.rs) on the text and the selection: "comment",
+    // "duplicate", "delete-line", "line-up", "line-down", "indent", "outdent", "upper",
+    // "lower", "newline", "goto".
+    callback edit-command(string, string, int, int);
+    // With a selection set from outside, take the keyboard too (an edit command, not find).
+    in property <bool> caret-focus;
 
     // Scroll so (line, column) is in view: set both, then bump the serial.
     in property <int> reveal-line;
@@ -101,12 +108,17 @@ export component SqlEditor inherits Rectangle {
     changed caret-serial => {
         input.set-selection-offsets(root.caret-target, root.select-end >= 0 ? root.select-end : root.caret-target);
         // A find match is shown without taking the keyboard from the find box.
-        if (root.select-end < 0) {
+        if (root.select-end < 0 || root.caret-focus) {
             input.focus();
         }
     }
 
     property <bool> popup: root.completions.length > 0 && input.has-focus;
+
+    property <int> focus-serial: EditorFocus.serial;
+    changed focus-serial => {
+        input.focus();
+    }
 
     property <length> pad: Metrics.s3;
 
@@ -116,6 +128,33 @@ export component SqlEditor inherits Rectangle {
 
     public function focus-editor() {
         input.focus();
+    }
+
+    // The editor's right-click menu: run, clipboard, format and
+    // line commands, navigation.
+    editor-menu := QuickMenu {
+        x: 0;
+        y: 0;
+        menu-width: 250px;
+        items: ["Run statement", "Run all statements", "-", "Cut", "Copy", "Paste", "Select all", "-", "Format SQL", "Toggle comment", "Upper case", "Lower case", "-", "Open declaration", "Outline…", "Find / replace", "Go to line…"];
+        keys: [Keys.run, Keys.run-all, "", Keys.mac ? "⌘X" : "Ctrl+X", Keys.copy, Keys.paste, Keys.select-all, "", Keys.format, Keys.mac ? "⌘/" : "Ctrl+/", Keys.mac ? "⇧⌘U" : "Ctrl+Shift+U", Keys.mac ? "⇧⌘L" : "Ctrl+Shift+L", "", "F3", Keys.mac ? "⇧⌘O" : "Ctrl+Shift+O", Keys.replace-label, Keys.mac ? "⌘G" : "Ctrl+G"];
+        off: [false, false, false, input.anchor-position-byte-offset == input.cursor-position-byte-offset, input.anchor-position-byte-offset == input.cursor-position-byte-offset];
+        pick(label) => {
+            if (label == "Run statement") { root.run-current(); }
+            if (label == "Run all statements") { root.run(); }
+            if (label == "Cut") { input.cut(); }
+            if (label == "Copy") { input.copy(); }
+            if (label == "Paste") { input.paste(); }
+            if (label == "Select all") { input.select-all(); }
+            if (label == "Format SQL") { root.format(); }
+            if (label == "Toggle comment") { root.edit-command("comment", input.text, input.anchor-position-byte-offset, input.cursor-position-byte-offset); }
+            if (label == "Upper case") { root.edit-command("upper", input.text, input.anchor-position-byte-offset, input.cursor-position-byte-offset); }
+            if (label == "Lower case") { root.edit-command("lower", input.text, input.anchor-position-byte-offset, input.cursor-position-byte-offset); }
+            if (label == "Open declaration") { root.edit-command("declaration", input.text, input.anchor-position-byte-offset, input.cursor-position-byte-offset); }
+            if (label == "Outline…") { root.edit-command("outline", input.text, input.anchor-position-byte-offset, input.cursor-position-byte-offset); }
+            if (label == "Find / replace") { root.find(true); }
+            if (label == "Go to line…") { root.edit-command("goto", input.text, input.anchor-position-byte-offset, input.cursor-position-byte-offset); }
+        }
     }
 
     keys := FocusScope {
@@ -147,6 +186,64 @@ export component SqlEditor inherits Rectangle {
                 }
             }
             let m = event.modifiers;
+            // Line editing: comment, move, duplicate, delete, indent, case, go to line.
+            if (Keys.primary(m.control, m.meta) && !m.alt && (event.text == "/" || event.text == "?")) {
+                root.edit-command("comment", input.text, input.anchor-position-byte-offset, input.cursor-position-byte-offset);
+                return accept;
+            }
+            if (m.alt && !Keys.primary(m.control, m.meta) && (event.text == Key.UpArrow || event.text == Key.DownArrow)) {
+                root.edit-command(event.text == Key.UpArrow ? "line-up" : "line-down", input.text, input.anchor-position-byte-offset, input.cursor-position-byte-offset);
+                return accept;
+            }
+            if (event.text == Key.Tab && !Keys.primary(m.control, m.meta) && !m.alt) {
+                root.edit-command(m.shift ? "outdent" : "indent", input.text, input.anchor-position-byte-offset, input.cursor-position-byte-offset);
+                return accept;
+            }
+            if (event.text == Key.Backtab) {
+                root.edit-command("outdent", input.text, input.anchor-position-byte-offset, input.cursor-position-byte-offset);
+                return accept;
+            }
+            if (event.text == Key.Return && !Keys.primary(m.control, m.meta) && !m.alt && !m.shift) {
+                root.edit-command("newline", input.text, input.anchor-position-byte-offset, input.cursor-position-byte-offset);
+                return accept;
+            }
+            // F3 opens the object under the caret.
+            if (event.text == Key.F3 && !Keys.primary(m.control, m.meta)) {
+                root.edit-command("declaration", input.text, input.anchor-position-byte-offset, input.cursor-position-byte-offset);
+                return accept;
+            }
+            // Ctrl+6 hides or shows the results, Ctrl+Shift+6 maximizes them.
+            if (Keys.primary(m.control, m.meta) && !m.alt && (event.text == "6" || event.text == "^")) {
+                root.edit-command(m.shift || event.text == "^" ? "maximize-results" : "toggle-results", "", 0, 0);
+                return accept;
+            }
+            if (Keys.primary(m.control, m.meta) && !m.alt) {
+                if (Keys.is(event.text, "d") && !m.shift) {
+                    root.edit-command("duplicate", input.text, input.anchor-position-byte-offset, input.cursor-position-byte-offset);
+                    return accept;
+                }
+                if (Keys.is(event.text, "k") && m.shift) {
+                    root.edit-command("delete-line", input.text, input.anchor-position-byte-offset, input.cursor-position-byte-offset);
+                    return accept;
+                }
+                if (Keys.is(event.text, "u") && m.shift) {
+                    root.edit-command("upper", input.text, input.anchor-position-byte-offset, input.cursor-position-byte-offset);
+                    return accept;
+                }
+                if (Keys.is(event.text, "l") && m.shift) {
+                    root.edit-command("lower", input.text, input.anchor-position-byte-offset, input.cursor-position-byte-offset);
+                    return accept;
+                }
+                // Ctrl+Shift+O: the script's outline.
+                if (Keys.is(event.text, "o") && m.shift) {
+                    root.edit-command("outline", input.text, input.anchor-position-byte-offset, input.cursor-position-byte-offset);
+                    return accept;
+                }
+                if (Keys.is(event.text, "g") && !m.shift) {
+                    root.edit-command("goto", input.text, input.anchor-position-byte-offset, input.cursor-position-byte-offset);
+                    return accept;
+                }
+            }
             if (Keys.completion(event.text, m.control, m.meta)) {
                 root.complete-request(input.text, input.cursor-position-byte-offset);
                 return accept;
@@ -234,13 +331,20 @@ export component SqlEditor inherits Rectangle {
                 viewport-width: Prefs.word-wrap ? self.width : max(self.width, input.preferred-width + 2 * root.pad + 24px);
                 viewport-height: max(self.height, input.preferred-height + 2 * root.pad);
 
-                // Clicking empty space below or beside the code still lands in the editor.
+                // Clicking empty space below or beside the code still lands in the editor; a
+                // right-click anywhere in it (the text input passes it on) opens the menu.
                 TouchArea {
                     width: flick.viewport-width;
                     height: flick.viewport-height;
                     mouse-cursor: MouseCursor.text;
                     clicked => {
                         input.focus();
+                    }
+                    pointer-event(event) => {
+                        if (event.button == PointerEventButton.right && event.kind == PointerEventKind.up) {
+                            input.focus();
+                            editor-menu.open(flick.x + self.mouse-x + flick.viewport-x, flick.y + self.mouse-y + flick.viewport-y);
+                        }
                     }
                 }
 

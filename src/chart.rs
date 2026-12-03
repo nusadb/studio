@@ -18,7 +18,7 @@ pub mod view;
 use std::fmt::Write as _;
 
 pub use axis::{Bucket, exact, fmt, parse_time};
-pub use map::{looks_like_points, position_columns, region_column};
+pub use map::{geojson_column, looks_like_points, position_columns, region_column};
 pub use rows::{is_numeric, is_time};
 pub use svg::svg;
 

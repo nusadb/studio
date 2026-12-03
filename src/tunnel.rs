@@ -25,7 +25,7 @@ pub const ASKPASS_ENV: &str = "NUSADB_STUDIO_SSH_PASSWORD";
 ///
 /// The reason the tunnel could not be opened, in the words of `ssh` when it said why.
 pub fn local_port(ssh: &SshTunnel, host: &str, port: u16) -> Result<u16, String> {
-    let key = format!("{}@{}:{}>{host}:{port}", ssh.user, ssh.host, ssh.port);
+    let key = tunnel_key(ssh, host, port);
     let mut guard = TUNNELS.lock().unwrap_or_else(PoisonError::into_inner);
     let tunnels = guard.get_or_insert_with(HashMap::new);
     if let Some((child, local)) = tunnels.get_mut(&key) {
@@ -105,6 +105,7 @@ pub fn local_port(ssh: &SshTunnel, host: &str, port: u16) -> Result<u16, String>
                 .filter(|l| !l.is_empty() && !l.starts_with("Warning: Permanently added"))
                 .collect();
             let said = said.join(" ");
+            let said = said.strip_prefix("ssh: ").unwrap_or(&said);
             return Err(if said.is_empty() {
                 "The SSH tunnel closed before it was ready.".to_owned()
             } else {
@@ -119,6 +120,22 @@ pub fn local_port(ssh: &SshTunnel, host: &str, port: u16) -> Result<u16, String>
     }
 }
 
+/// What a tunnel is shared by. The key file and the password are part of it, so a test with
+/// other credentials opens its own tunnel instead of borrowing one that already logged in.
+fn tunnel_key(ssh: &SshTunnel, host: &str, port: u16) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut secret = std::collections::hash_map::DefaultHasher::new();
+    ssh.password.hash(&mut secret);
+    format!(
+        "{}@{}:{}>{host}:{port} key={} pw={:x}",
+        ssh.user,
+        ssh.host,
+        ssh.port,
+        ssh.key_path,
+        secret.finish()
+    )
+}
+
 /// Close every tunnel (Studio is exiting).
 pub fn close_all() {
     let mut guard = TUNNELS.lock().unwrap_or_else(PoisonError::into_inner);
@@ -127,5 +144,29 @@ pub fn close_all() {
             let _ = child.kill();
             let _ = child.wait();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tunnel(key: &str, password: &str) -> SshTunnel {
+        SshTunnel {
+            host: "bastion".into(),
+            port: 22,
+            user: "ops".into(),
+            key_path: key.into(),
+            password: password.into(),
+        }
+    }
+
+    #[test]
+    fn other_credentials_do_not_share_a_tunnel() {
+        let a = tunnel_key(&tunnel("/k/a", ""), "db", 5678);
+        assert_eq!(a, tunnel_key(&tunnel("/k/a", ""), "db", 5678));
+        assert_ne!(a, tunnel_key(&tunnel("/k/b", ""), "db", 5678));
+        assert_ne!(a, tunnel_key(&tunnel("/k/a", "secret"), "db", 5678));
+        assert!(!tunnel_key(&tunnel("", "secret"), "db", 5678).contains("secret"));
     }
 }

@@ -155,9 +155,9 @@ impl Controller {
             label: p.label().into(),
         }));
         let mut tab = window.get_data_tab().to_string();
-        let analysis = tabs
-            .iter()
-            .any(|t| t.id == tab.as_str() && (tab == "profile" || tab == "vectors"));
+        let analysis = tabs.iter().any(|t| {
+            t.id == tab.as_str() && matches!(tab.as_str(), "profile" | "vectors" | "search")
+        });
         if tab != "data" && !analysis && !pages.is_empty() && !pages.iter().any(|p| p.id == tab) {
             // A tab this kind does not have (a view has no Indexes): fall back to the first.
             tab = pages[0].id.to_owned();
@@ -214,6 +214,7 @@ impl Controller {
                 }
             },
             "vectors" => self.vectors_load(window),
+            "search" => self.search_load(window),
             _ => {},
         }
         if id == "data"

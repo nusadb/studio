@@ -1,3 +1,4 @@
+import { QuickMenu } from "../components/quick_menu.slint";
 import { ScrollView } from "std-widgets.slint";
 import { Theme, Metrics, PaletteStore, CellPreview } from "../theme.slint";
 import { SqlLayer, GridColumn, GridRow, MessageRow, HistoryRow, PlanRow, QueryTabRow, CompletionRow, NotifyRow, ResultPart, ChartBar, ChartPoint, ChartTick, ChartSlice } from "../models.slint";
@@ -33,12 +34,21 @@ component ResultTab inherits Rectangle {
     in property <string> active-id;
     in property <bool> alert;
     callback picked();
+    // Double-click a result tab: the results take the whole height, or give it back.
+    callback double-picked();
 
     property <bool> active: root.id == root.active-id;
 
     horizontal-stretch: 0;
     min-width: tab-row.preferred-width;
     background: Colors.transparent;
+
+    tab-sizer := Text {
+        visible: false;
+        text: root.label;
+        font-size: Metrics.text-sm;
+        font-weight: 600;
+    }
 
     tab-row := HorizontalLayout {
         // Snug enough that every tab still fits a narrow window.
@@ -53,6 +63,8 @@ component ResultTab inherits Rectangle {
                 : touch.has-hover ? Theme.foreground : Theme.muted-fg;
             font-size: Metrics.text-sm;
             font-weight: root.active ? 600 : 400;
+            min-width: tab-sizer.preferred-width;
+            horizontal-alignment: center;
             vertical-alignment: center;
         }
 
@@ -76,6 +88,9 @@ component ResultTab inherits Rectangle {
         mouse-cursor: MouseCursor.pointer;
         clicked => {
             root.picked();
+        }
+        double-clicked => {
+            root.double-picked();
         }
     }
 }
@@ -119,6 +134,11 @@ component TextPane inherits Rectangle {
 
 // Centre screen: the SQL workspace — editor on top, results below.
 export component Workspace inherits Rectangle {
+    in property <[int]> column-order;
+    callback column-moved(int, int);
+    callback grid-find(string, string);
+    in property <string> grid-find-status;
+    in property <int> grid-reveal-request;
     in property <[SqlLayer]> layers;
     in property <string> line-numbers;
     in-out property <string> sql-text;
@@ -128,6 +148,9 @@ export component Workspace inherits Rectangle {
     in property <[MessageRow]> messages;
     // Result sets of a script that returned more than one, and the one showing.
     in property <[ResultPart]> result-parts;
+    // The result tab on show is pinned.
+    property <bool> part-pinned: root.result-part >= 0 && root.result-part < root.result-parts.length && root.result-parts[root.result-part].pinned;
+    callback toggle-pin();
     in property <int> result-part;
     callback pick-part(int);
     // Chart tab: what is drawn, set by the controller from the showing result.
@@ -178,6 +201,8 @@ export component Workspace inherits Rectangle {
 
     callback edited(string, int);
     callback caret-moved(int);
+    callback edit-command(string, string, int, int);
+    in property <bool> caret-focus;
     in property <[CompletionRow]> completions;
     in-out property <int> completion-index;
     in property <int> completion-line;
@@ -233,15 +258,43 @@ export component Workspace inherits Rectangle {
     callback file-save-as();
     callback tab-select(int);
     callback tab-close(int);
+    // The tab menu: "close-others", "close-right", "close-all", "rename", "duplicate".
+    callback tab-command(string, int);
+    property <int> tab-menu-id;
+    property <bool> tab-menu-last;
 
     // Share of the height the editor takes; the rest goes to the results. Dragged with the
     // splitter between them.
     in-out property <float> editor-share: 0.42;
+    // The split before the results were maximized or hidden, to go back to.
+    property <float> share-before: 0.42;
+    // Maximize the results (double-click a result tab, Ctrl+Shift+6) and
+    // hide or show them (Ctrl+6). Each acts as a toggle.
+    public function maximize-results() {
+        if (root.editor-share > 0.02) {
+            root.share-before = root.editor-share;
+            root.editor-share = 0;
+        } else {
+            root.editor-share = root.share-before > 0.02 && root.share-before < 0.98 ? root.share-before : 0.42;
+        }
+    }
+    public function toggle-results() {
+        if (root.editor-share < 0.98) {
+            root.share-before = root.editor-share;
+            root.editor-share = 1;
+        } else {
+            root.editor-share = root.share-before > 0.02 && root.share-before < 0.98 ? root.share-before : 0.42;
+        }
+    }
     // The splitter was let go: the owner remembers the share for the next start.
     callback split-moved(float);
 
     // Seconds since the current run started, counted here so the controller need not tick.
     property <int> running-tenths;
+    // Statements finished and in all, of the script running now (Run all of a long file).
+    in property <int> run-done;
+    in property <int> run-total;
+    callback poll-progress();
 
     background: Theme.background;
     min-width: 0px;
@@ -253,6 +306,7 @@ export component Workspace inherits Rectangle {
         running: root.running;
         triggered => {
             root.running-tenths += 1;
+            root.poll-progress();
         }
     }
 
@@ -269,6 +323,22 @@ export component Workspace inherits Rectangle {
             background: Theme.chrome;
             clip: true;
 
+            tab-menu := QuickMenu {
+                x: 0;
+                y: 0;
+                items: ["Close", "Close others", "Close tabs to the right", "Close all", "-", "Rename…", "Duplicate"];
+                keys: [Keys.close-tab, "", "", "", "", "", ""];
+                off: [false, root.tabs.length < 2, root.tab-menu-last, false, false, false, false];
+                pick(label) => {
+                    if (label == "Close") { root.tab-close(root.tab-menu-id); }
+                    if (label == "Close others") { root.tab-command("close-others", root.tab-menu-id); }
+                    if (label == "Close tabs to the right") { root.tab-command("close-right", root.tab-menu-id); }
+                    if (label == "Close all") { root.tab-command("close-all", root.tab-menu-id); }
+                    if (label == "Rename…") { root.tab-command("rename", root.tab-menu-id); }
+                    if (label == "Duplicate") { root.tab-command("duplicate", root.tab-menu-id); }
+                }
+            }
+
             Rectangle {
                 y: parent.height - 1px;
                 width: parent.width;
@@ -280,7 +350,7 @@ export component Workspace inherits Rectangle {
                 alignment: start;
                 padding-left: Metrics.s1;
 
-                for tab in root.tabs: Rectangle {
+                for tab[ti] in root.tabs: Rectangle {
                     horizontal-stretch: 0;
                     min-width: 96px;
                     max-width: 220px;
@@ -290,10 +360,16 @@ export component Workspace inherits Rectangle {
                         clicked => {
                             root.tab-select(tab.id);
                         }
-                        // Middle-click closes, as in browsers and IDEs.
+                        // Middle-click closes, as in browsers and IDEs; right-click opens the
+                        // tab menu.
                         pointer-event(event) => {
                             if (event.button == PointerEventButton.middle && event.kind == PointerEventKind.up) {
                                 root.tab-close(tab.id);
+                            }
+                            if (event.button == PointerEventButton.right && event.kind == PointerEventKind.up) {
+                                root.tab-menu-id = tab.id;
+                                root.tab-menu-last = ti == root.tabs.length - 1;
+                                tab-menu.open(parent.x + self.mouse-x, parent.height);
                             }
                         }
                     }
@@ -856,9 +932,25 @@ export component Workspace inherits Rectangle {
             }
         }
 
+        // Progress through a long script (a restore): a thin bar under the toolbar.
+        if root.running && root.run-total > 1: Rectangle {
+            height: 3px;
+            background: Theme.border;
+
+            Rectangle {
+                x: 0;
+                width: parent.width * min(1, root.run-done / max(1, root.run-total));
+                background: Theme.primary;
+                animate width { duration: 120ms; }
+            }
+        }
+
         // ── SQL editor ───────────────────────────────────────────────────────
         editor := SqlEditor {
             vertical-stretch: root.editor-share * 100;
+            // The split line can go all the way up: the results then take the whole height.
+            min-height: 0px;
+            preferred-height: 0px;
             layers: root.layers;
             line-numbers: root.line-numbers;
             text <=> root.sql-text;
@@ -868,6 +960,16 @@ export component Workspace inherits Rectangle {
             edited(text, caret) => {
                 root.edited(text, caret);
             }
+            edit-command(cmd, text, anchor, caret) => {
+                if (cmd == "maximize-results") {
+                    root.maximize-results();
+                } else if (cmd == "toggle-results") {
+                    root.toggle-results();
+                } else {
+                    root.edit-command(cmd, text, anchor, caret);
+                }
+            }
+            caret-focus: root.caret-focus;
             completions: root.completions;
             completion-index <=> root.completion-index;
             completion-line: root.completion-line;
@@ -966,9 +1068,10 @@ export component Workspace inherits Rectangle {
                     if (self.pressed) {
                         // From where the pointer is, not by adding up deltas: the line moves
                         // under the pointer while dragging, so deltas would overshoot.
-                        root.editor-share = max(0.12, min(0.85,
-                            (self.absolute-position.y + self.mouse-y - editor.absolute-position.y)
-                                / max(1px, editor.height + results-panel.height)));
+                        // Near either end it snaps shut, so the other side gets everything.
+                        let share = (self.absolute-position.y + self.mouse-y - editor.absolute-position.y)
+                            / max(1px, editor.height + results-panel.height);
+                        root.editor-share = share < 0.04 ? 0 : share > 0.96 ? 1 : share;
                     }
                 }
                 double-clicked => {
@@ -1003,6 +1106,9 @@ export component Workspace inherits Rectangle {
                         label: "Results";
                         id: "results";
                         active-id: root.result-tab;
+                        double-picked => {
+                            root.maximize-results();
+                        }
                         picked => {
                             root.result-tab = "results";
                         }
@@ -1014,6 +1120,9 @@ export component Workspace inherits Rectangle {
                         alert: root.has-error;
                         id: "messages";
                         active-id: root.result-tab;
+                        double-picked => {
+                            root.maximize-results();
+                        }
                         picked => {
                             root.result-tab = "messages";
                         }
@@ -1023,6 +1132,9 @@ export component Workspace inherits Rectangle {
                         label: "JSON";
                         id: "json";
                         active-id: root.result-tab;
+                        double-picked => {
+                            root.maximize-results();
+                        }
                         picked => {
                             root.result-tab = "json";
                         }
@@ -1032,6 +1144,9 @@ export component Workspace inherits Rectangle {
                         label: "Chart";
                         id: "chart";
                         active-id: root.result-tab;
+                        double-picked => {
+                            root.maximize-results();
+                        }
                         picked => {
                             root.result-tab = "chart";
                             ChartStore.opened();
@@ -1042,6 +1157,9 @@ export component Workspace inherits Rectangle {
                         label: "Pivot";
                         id: "pivot";
                         active-id: root.result-tab;
+                        double-picked => {
+                            root.maximize-results();
+                        }
                         picked => {
                             root.result-tab = "pivot";
                             PivotStore.opened();
@@ -1052,6 +1170,9 @@ export component Workspace inherits Rectangle {
                         label: "Plan";
                         id: "plan";
                         active-id: root.result-tab;
+                        double-picked => {
+                            root.maximize-results();
+                        }
                         picked => {
                             root.result-tab = "plan";
                         }
@@ -1062,6 +1183,9 @@ export component Workspace inherits Rectangle {
                         count: root.notify-rows.length > 0 ? root.notify-rows.length : "";
                         id: "notify";
                         active-id: root.result-tab;
+                        double-picked => {
+                            root.maximize-results();
+                        }
                         picked => {
                             root.result-tab = "notify";
                         }
@@ -1072,6 +1196,9 @@ export component Workspace inherits Rectangle {
                         count: root.history.length > 0 ? root.history.length : "";
                         id: "history";
                         active-id: root.result-tab;
+                        double-picked => {
+                            root.maximize-results();
+                        }
                         picked => {
                             root.result-tab = "history";
                         }
@@ -1081,9 +1208,40 @@ export component Workspace inherits Rectangle {
                         horizontal-stretch: 0;
                     }
 
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+
+                        AppButton {
+                            icon: root.editor-share > 0.02 ? "zoom-in" : "zoom-out";
+                            tooltip: root.editor-share > 0.02
+                                ? "Maximize results (double-click a tab, Ctrl+Shift+6)"
+                                : "Restore the editor (double-click a tab, Ctrl+Shift+6)";
+                            variant: "ghost";
+                            size: "sm";
+                            clicked => {
+                                root.maximize-results();
+                            }
+                        }
+                    }
+
                     if root.result-tab == "results" && root.columns.length > 0: HorizontalLayout {
                         spacing: 2px;
                         padding-right: Metrics.s2;
+
+                        VerticalLayout {
+                            alignment: center;
+
+                            AppButton {
+                                icon: "pin";
+                                tooltip: root.part-pinned ? "Unpin this result: the next run replaces it" : "Pin this result: the next run opens beside it";
+                                variant: root.part-pinned ? "secondary" : "ghost";
+                                size: "sm";
+                                clicked => {
+                                    root.toggle-pin();
+                                }
+                            }
+                        }
 
                         VerticalLayout {
                             alignment: center;
@@ -1119,7 +1277,7 @@ export component Workspace inherits Rectangle {
 
                             AppButton {
                                 icon: "download";
-                                tooltip: "Export to CSV or JSON…";
+                                tooltip: "Export rows: CSV, Excel, JSON, SQL, Parquet…";
                                 variant: "ghost";
                                 size: "sm";
                                 clicked => {
@@ -1130,14 +1288,27 @@ export component Workspace inherits Rectangle {
                     }
 
                     // Says why a result cannot be edited; the reason is in its tooltip.
+                    // A small badge, so it reads as a state of the result and not as one more tab.
                     if root.results-read-only != "" && !root.running: Rectangle {
                         horizontal-stretch: 0;
-                        min-width: ro-label.preferred-width + 2 * Metrics.s2;
+                        min-width: ro-label.preferred-width + 2 * Metrics.s2 + 12px;
+
+                        Rectangle {
+                            x: Metrics.s2;
+                            y: (parent.height - self.height) / 2;
+                            width: ro-label.preferred-width + 12px;
+                            height: 18px;
+                            border-radius: 9px;
+                            border-width: 1px;
+                            border-color: ro-touch.has-hover ? Theme.muted-fg : Theme.border;
+                            background: Theme.muted;
+                        }
 
                         ro-label := Text {
+                            x: Metrics.s2 + 6px;
                             text: "Read-only";
                             color: ro-touch.has-hover ? Theme.foreground : Theme.muted-fg;
-                            font-size: Metrics.text-sm;
+                            font-size: Metrics.text-xs;
                             vertical-alignment: center;
                         }
 
@@ -1158,6 +1329,7 @@ export component Workspace inherits Rectangle {
                     Text {
                         text: root.running
                             ? "Running… " + Math.floor(root.running-tenths / 10) + "." + Math.mod(root.running-tenths, 10) + " s"
+                                + (root.run-total > 1 ? " · statement " + min(root.run-done + 1, root.run-total) + " of " + root.run-total : "")
                             : root.result-summary;
                         color: root.running ? Theme.warning : Theme.muted-fg;
                         font-size: Metrics.text-sm;
@@ -1178,7 +1350,7 @@ export component Workspace inherits Rectangle {
                 // Results.
                 if root.result-tab == "results" && root.columns.length > 0: VerticalLayout {
                     // One tab per result set when a script runs several SELECTs.
-                    if root.result-parts.length > 1: Rectangle {
+                    if root.result-parts.length > 1 || root.part-pinned: Rectangle {
                         height: 30px;
                         background: Theme.card;
 
@@ -1195,7 +1367,24 @@ export component Workspace inherits Rectangle {
 
                             for part[i] in root.result-parts: Rectangle {
                                 property <bool> on: i == root.result-part;
-                                width: part-text.preferred-width + 2 * Metrics.s3;
+                                width: part-sizer.preferred-width + 2 * Metrics.s3 + (part.pinned ? 16px : 0px);
+
+                                // The bold label's width, so picking a result does not move the
+                                // others.
+                                part-sizer := Text {
+                                    visible: false;
+                                    text: part.label + "  ·  " + part.rows;
+                                    font-size: Metrics.text-sm;
+                                    font-weight: 600;
+                                }
+
+                                if part.pinned: Icon {
+                                    x: Metrics.s3 - 2px;
+                                    y: (parent.height - self.height) / 2;
+                                    name: "pin";
+                                    size: 12px;
+                                    tint: Theme.primary;
+                                }
                                 background: self.on ? Theme.background : part-touch.has-hover ? Theme.muted : Colors.transparent;
 
                                 Rectangle {
@@ -1205,6 +1394,7 @@ export component Workspace inherits Rectangle {
                                 }
 
                                 part-text := Text {
+                                    x: Metrics.s3 + (part.pinned ? 14px : 0px);
                                     text: part.label + "  ·  " + part.rows;
                                     color: parent.on ? Theme.foreground : Theme.muted-fg;
                                     font-size: Metrics.text-sm;
@@ -1261,6 +1451,11 @@ export component Workspace inherits Rectangle {
                         has-hidden: root.has-hidden;
                         anchor-row <=> root.anchor-row;
                         anchor-col <=> root.anchor-col;
+                        find(text, mode) => {
+                            root.grid-find(text, mode);
+                        }
+                        find-status: root.grid-find-status;
+                        reveal-request: root.grid-reveal-request;
                         action(name, r1, c1, r2, c2) => {
                             root.grid-action(name, r1, c1, r2, c2);
                         }
@@ -1272,6 +1467,10 @@ export component Workspace inherits Rectangle {
                         }
                         column-resized(c, w) => {
                             root.column-resized(c, w);
+                        }
+                        order: root.column-order;
+                        column-moved(c, p) => {
+                            root.column-moved(c, p);
                         }
                         column-fit(c) => {
                             root.column-fit(c);

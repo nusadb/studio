@@ -36,13 +36,21 @@ component FilterChip inherits Rectangle {
     callback picked();
 
     height: 26px;
-    width: chip-text.preferred-width + 20px;
+    // Sized by the bold label, so picking a chip does not move its neighbours.
+    width: chip-sizer.preferred-width + 20px;
     border-radius: 13px;
     border-width: 1px;
     border-color: root.on ? root.tone : touch.has-hover ? Theme.muted-fg : Theme.border;
     background: root.on ? root.tone.with-alpha(0.14) : Colors.transparent;
 
-    chip-text := Text {
+    chip-sizer := Text {
+        visible: false;
+        text: root.label;
+        font-size: Metrics.text-sm;
+        font-weight: 600;
+    }
+
+    Text {
         text: root.label;
         color: root.on ? root.tone : Theme.sidebar-fg;
         font-size: Metrics.text-sm;
@@ -72,7 +80,6 @@ component ServerLine inherits Rectangle {
     callback remove();
 
     property <bool> live: root.server.status == "connected" || root.server.status == "connecting";
-    property <bool> hot: touch.has-hover || root.focused;
 
     height: 56px;
     background: root.focused ? Theme.primary.with-alpha(0.08)
@@ -139,6 +146,15 @@ component ServerLine inherits Rectangle {
 
                         EnvBadge {
                             env: root.server.env;
+                        }
+                    }
+
+                    if root.server.read-only: VerticalLayout {
+                        alignment: center;
+
+                        Badge {
+                            label: "READ-ONLY";
+                            tone: Theme.info;
                         }
                     }
 
@@ -308,7 +324,6 @@ component ServerLine inherits Rectangle {
 
             VerticalLayout {
                 alignment: center;
-                visible: root.hot;
 
                 AppButton {
                     icon: "pencil";
@@ -321,7 +336,6 @@ component ServerLine inherits Rectangle {
 
             VerticalLayout {
                 alignment: center;
-                visible: root.hot;
 
                 AppButton {
                     icon: "copy";
@@ -334,7 +348,6 @@ component ServerLine inherits Rectangle {
 
             VerticalLayout {
                 alignment: center;
-                visible: root.hot;
 
                 AppButton {
                     icon: "trash";
@@ -592,6 +605,19 @@ component ServerDetails inherits Rectangle {
                 }
 
                 Fact {
+                    label: "Access";
+                    value: root.server.read-only ? "Read-only: statements that write are refused" : "Read and write";
+                    tone: root.server.read-only ? Theme.info : Theme.foreground;
+                }
+
+                Fact {
+                    label: "Init SQL";
+                    value: root.server.init-sql != "" ? root.server.init-sql : "None";
+                    mono: root.server.init-sql != "";
+                    tone: root.server.init-sql != "" ? Theme.foreground : Theme.muted-fg;
+                }
+
+                Fact {
                     label: "Environment";
                     value: root.server.env == "prod" ? "Production: every change is confirmed"
                         : root.server.env == "staging" ? "Staging" : "Development";
@@ -661,9 +687,16 @@ component FormTab inherits Rectangle {
     callback picked();
 
     height: 34px;
-    width: tab-text.preferred-width + 28px + (root.flagged ? 10px : 0px);
+    width: tab-sizer.preferred-width + 28px + (root.flagged ? 10px : 0px);
 
-    tab-text := Text {
+    tab-sizer := Text {
+        visible: false;
+        text: root.label;
+        font-size: Metrics.text-sm;
+        font-weight: 600;
+    }
+
+    Text {
         x: 14px;
         text: root.label;
         color: root.on ? Theme.foreground : Theme.muted-fg;
@@ -836,15 +869,10 @@ component FileField inherits VerticalLayout {
 
 // The Servers screen: every saved server in a list grouped by folder, the details of the one
 // in focus beside it, and the add / edit form as a dialog.
-export component ConnectionManager inherits Rectangle {
-    in property <[ServerRow]> servers;
-    in property <int> total;
-    in property <string> summary;
-    in property <ServerRow> current;
-    in property <int> focus-id: -1;
-    in property <int> selected-id: -1;
+// The add / edit server form. It sits at the window's root so its backdrop dims every bar.
+export component ServerFormDialog inherits Rectangle {
+    in-out property <bool> form-open;
     in property <bool> editing: false;
-    in-out property <bool> form-open: false;
     in property <string> test-state: "idle";
     in property <string> test-message;
     in property <string> form-error;
@@ -867,6 +895,539 @@ export component ConnectionManager inherits Rectangle {
     in-out property <string> draft-ssh-user;
     in-out property <string> draft-ssh-key;
     in-out property <string> draft-ssh-password;
+    in-out property <bool> draft-read-only;
+    in-out property <string> draft-init-sql;
+
+    callback save();
+    callback test();
+    callback draft-changed();
+    callback pick-file(string);
+    callback copy(string);
+    callback reset();
+
+    // "general" | "security" | "advanced"
+    property <string> form-tab: "general";
+    property <string> url: "nusadb://" + root.draft-user + "@" + root.draft-host + ":" + root.draft-port + "/" + root.draft-database
+        + (root.draft-tls ? "?tls=on" : "");
+
+    background: #00000066;
+
+    TouchArea { }
+
+    // The Name field takes the focus once, after the menu or button that opened the form has
+    // let go of it.
+    property <bool> name-focused;
+
+    // Escape closes the form from any field.
+    form-keys := FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                root.form-open = false;
+                root.reset();
+                return accept;
+            }
+            return reject;
+        }
+
+        dialog := Rectangle {
+            width: min(680px, root.width - 48px);
+            height: min(600px, root.height - 40px);
+            border-radius: Metrics.radius-lg;
+            border-width: 1px;
+            border-color: Theme.border;
+            background: Theme.popover;
+            drop-shadow-blur: 24px;
+            drop-shadow-color: #00000055;
+            clip: true;
+
+            VerticalLayout {
+                // Title
+                HorizontalLayout {
+                    padding-left: Metrics.s5;
+                    padding-right: Metrics.s3;
+                    padding-top: Metrics.s4;
+                    spacing: Metrics.s2;
+
+                    VerticalLayout {
+                        spacing: 2px;
+                        horizontal-stretch: 1;
+
+                        Text {
+                            text: root.editing ? "Edit server" : "New server";
+                            color: Theme.foreground;
+                            font-size: Metrics.text-lg;
+                            font-weight: 600;
+                        }
+
+                        Text {
+                            text: root.editing && root.draft-name != "" ? root.draft-name : "Connection details for a NusaDB server";
+                            color: Theme.muted-fg;
+                            font-size: Metrics.text-sm;
+                            overflow: elide;
+                        }
+                    }
+
+                    VerticalLayout {
+                        alignment: start;
+                        horizontal-stretch: 0;
+
+                        AppButton {
+                            icon: "close";
+                            tooltip: "Close";
+                            variant: "ghost";
+                            size: "sm";
+                            clicked => {
+                                root.form-open = false;
+                                root.reset();
+                            }
+                        }
+                    }
+                }
+
+                // Tabs
+                Rectangle {
+                    height: 36px;
+
+                    Rectangle {
+                        y: parent.height - 1px;
+                        height: 1px;
+                        background: Theme.border;
+                    }
+
+                    HorizontalLayout {
+                        padding-left: Metrics.s4;
+                        alignment: start;
+
+                        FormTab {
+                            label: "General";
+                            on: root.form-tab == "general";
+                            picked => { root.form-tab = "general"; }
+                        }
+
+                        FormTab {
+                            label: "TLS and SSH";
+                            on: root.form-tab == "security";
+                            flagged: root.draft-tls || root.draft-ssh-on;
+                            picked => { root.form-tab = "security"; }
+                        }
+
+                        FormTab {
+                            label: "Advanced";
+                            on: root.form-tab == "advanced";
+                            picked => { root.form-tab = "advanced"; }
+                        }
+                    }
+                }
+
+                body := ScrollView {
+                    vertical-stretch: 1;
+
+                    VerticalLayout {
+                        width: body.visible-width;
+                        padding-left: Metrics.s5;
+                        padding-right: Metrics.s5;
+                        padding-top: Metrics.s4;
+                        padding-bottom: Metrics.s4;
+                        spacing: Metrics.s3;
+                        alignment: start;
+
+                        // ── General ──────────────────────────────────────────
+                        if root.form-tab == "general": HorizontalLayout {
+                            spacing: Metrics.s3;
+
+                            Timer {
+                                interval: 60ms;
+                                running: !root.name-focused;
+                                triggered => {
+                                    root.name-focused = true;
+                                    name-field.focus-input();
+                                }
+                            }
+
+                            name-field := FormField {
+                                horizontal-stretch: 1;
+                                preferred-width: 100px;
+                                label: "Name";
+                                placeholder: "e.g. prod-jakarta";
+                                text <=> root.draft-name;
+                                edited => { root.draft-changed(); }
+                            }
+
+                            FormField {
+                                horizontal-stretch: 1;
+                                preferred-width: 100px;
+                                label: "Folder";
+                                placeholder: "Optional, e.g. Production";
+                                text <=> root.draft-folder;
+                                edited => { root.draft-changed(); }
+                            }
+                        }
+
+                        if root.form-tab == "general": HorizontalLayout {
+                            spacing: Metrics.s3;
+
+                            FormField {
+                                label: "Host";
+                                placeholder: "127.0.0.1 or db.example.com";
+                                mono: true;
+                                text <=> root.draft-host;
+                                edited => { root.draft-changed(); }
+                            }
+
+                            VerticalLayout {
+                                width: 110px;
+
+                                FormField {
+                                    label: "Port";
+                                    placeholder: "5678";
+                                    mono: true;
+                                    text <=> root.draft-port;
+                                    edited => { root.draft-changed(); }
+                                }
+                            }
+                        }
+
+                        if root.form-tab == "general": HorizontalLayout {
+                            spacing: Metrics.s3;
+
+                            FormField {
+                                horizontal-stretch: 1;
+                                preferred-width: 100px;
+                                label: "User";
+                                placeholder: "nusadb-root";
+                                mono: true;
+                                text <=> root.draft-user;
+                                edited => { root.draft-changed(); }
+                            }
+
+                            FormField {
+                                horizontal-stretch: 1;
+                                preferred-width: 100px;
+                                label: "Database";
+                                placeholder: "nusadb";
+                                mono: true;
+                                text <=> root.draft-database;
+                                edited => { root.draft-changed(); }
+                            }
+                        }
+
+                        if root.form-tab == "general": FormField {
+                            label: "Password";
+                            placeholder: "Empty for trust authentication";
+                            password: true;
+                            text <=> root.draft-password;
+                            edited => { root.draft-changed(); }
+                        }
+
+                        if root.form-tab == "general": HorizontalLayout {
+                            spacing: Metrics.s2;
+
+                            Toggle {
+                                label: "Save password in the system keychain";
+                                checked <=> root.draft-remember;
+                                toggled => { root.draft-changed(); }
+                            }
+
+                            Text {
+                                text: root.draft-remember ? "Never written to Studio's files." : "Otherwise kept for this session only.";
+                                color: Theme.muted-fg;
+                                font-size: Metrics.text-xs;
+                                vertical-alignment: center;
+                                horizontal-alignment: right;
+                                horizontal-stretch: 1;
+                                overflow: elide;
+                            }
+                        }
+
+                        if root.form-tab == "general": Text {
+                            text: "Environment";
+                            color: Theme.muted-fg;
+                            font-size: Metrics.text-sm;
+                            font-weight: 500;
+                        }
+
+                        if root.form-tab == "general": HorizontalLayout {
+                            spacing: Metrics.s2;
+
+                            EnvChoice {
+                                env: "prod";
+                                title: "Production";
+                                note: "Changes are confirmed first";
+                                active: root.draft-env == "prod";
+                                picked => {
+                                    root.draft-env = "prod";
+                                    root.draft-changed();
+                                }
+                            }
+
+                            EnvChoice {
+                                env: "staging";
+                                title: "Staging";
+                                note: "Shared test data";
+                                active: root.draft-env == "staging";
+                                picked => {
+                                    root.draft-env = "staging";
+                                    root.draft-changed();
+                                }
+                            }
+
+                            EnvChoice {
+                                env: "dev";
+                                title: "Development";
+                                note: "Local or personal";
+                                active: root.draft-env == "dev";
+                                picked => {
+                                    root.draft-env = "dev";
+                                    root.draft-changed();
+                                }
+                            }
+                        }
+
+                        // ── TLS and SSH ──────────────────────────────────────
+                        if root.form-tab == "security": Toggle {
+                            label: "Encrypt with TLS";
+                            checked <=> root.draft-tls;
+                            toggled => { root.draft-changed(); }
+                        }
+
+                        if root.form-tab == "security" && root.draft-tls: FileField {
+                            label: "CA certificate";
+                            placeholder: "/path/to/ca.pem";
+                            hint: "The PEM bundle the server certificate is checked against. There is no option to skip the check.";
+                            text <=> root.draft-ca-path;
+                            edited => { root.draft-changed(); }
+                            browse => { root.pick-file("ca"); }
+                        }
+
+                        if root.form-tab == "security" && !root.draft-tls: Text {
+                            text: "Without TLS, queries, results and the password exchange travel unencrypted. Fine on localhost or inside an SSH tunnel.";
+                            color: Theme.muted-fg;
+                            font-size: Metrics.text-xs;
+                            wrap: word-wrap;
+                        }
+
+                        if root.form-tab == "security": Rectangle {
+                            height: 1px;
+                            background: Theme.border;
+                        }
+
+                        if root.form-tab == "security": Toggle {
+                            label: "Connect through an SSH tunnel";
+                            checked <=> root.draft-ssh-on;
+                            toggled => { root.draft-changed(); }
+                        }
+
+                        if root.form-tab == "security" && !root.draft-ssh-on: Text {
+                            text: "For a server only reachable through a bastion host. Host and Port on the General tab are then as the SSH host sees them.";
+                            color: Theme.muted-fg;
+                            font-size: Metrics.text-xs;
+                            wrap: word-wrap;
+                        }
+
+                        if root.form-tab == "security" && root.draft-ssh-on: HorizontalLayout {
+                            spacing: Metrics.s3;
+
+                            FormField {
+                                label: "SSH host";
+                                placeholder: "bastion.example.com";
+                                mono: true;
+                                text <=> root.draft-ssh-host;
+                                edited => { root.draft-changed(); }
+                            }
+
+                            VerticalLayout {
+                                width: 110px;
+
+                                FormField {
+                                    label: "SSH port";
+                                    placeholder: "22";
+                                    mono: true;
+                                    text <=> root.draft-ssh-port;
+                                    edited => { root.draft-changed(); }
+                                }
+                            }
+                        }
+
+                        if root.form-tab == "security" && root.draft-ssh-on: FormField {
+                            label: "SSH user";
+                            placeholder: "ubuntu";
+                            mono: true;
+                            text <=> root.draft-ssh-user;
+                            edited => { root.draft-changed(); }
+                        }
+
+                        if root.form-tab == "security" && root.draft-ssh-on: FileField {
+                            label: "Private key file";
+                            placeholder: "~/.ssh/id_ed25519";
+                            hint: "Empty: the SSH agent or your default key.";
+                            text <=> root.draft-ssh-key;
+                            edited => { root.draft-changed(); }
+                            browse => { root.pick-file("key"); }
+                        }
+
+                        if root.form-tab == "security" && root.draft-ssh-on: FormField {
+                            label: "SSH password";
+                            placeholder: "Only for hosts without key login";
+                            hint: "Kept for this session only.";
+                            password: true;
+                            text <=> root.draft-ssh-password;
+                            edited => { root.draft-changed(); }
+                        }
+
+                        // ── Advanced ─────────────────────────────────────────
+                        if root.form-tab == "advanced": Toggle {
+                            label: "Read-only connection";
+                            checked <=> root.draft-read-only;
+                            toggled => { root.draft-changed(); }
+                        }
+
+                        if root.form-tab == "advanced": Text {
+                            text: "Only statements that read run: SELECT, WITH, EXPLAIN, SHOW. Anything that writes or changes structure is refused before it reaches the server, and grids open read-only.";
+                            color: Theme.muted-fg;
+                            font-size: Metrics.text-xs;
+                            wrap: word-wrap;
+                        }
+
+                        if root.form-tab == "advanced": Rectangle {
+                            height: 1px;
+                            background: Theme.border;
+                        }
+
+                        if root.form-tab == "advanced": FormField {
+                            label: "Init SQL";
+                            placeholder: "SET search_path = app, public";
+                            hint: "Runs on every new session before anything else. Separate statements with ;";
+                            mono: true;
+                            text <=> root.draft-init-sql;
+                            edited => { root.draft-changed(); }
+                        }
+
+                        if root.form-tab == "advanced": FormField {
+                            label: "Metrics endpoint";
+                            placeholder: "http://127.0.0.1:9100/metrics";
+                            hint: "The server's --metrics-listen address. The Monitor screen reads it.";
+                            mono: true;
+                            text <=> root.draft-metrics;
+                            edited => { root.draft-changed(); }
+                        }
+
+                        if root.form-tab == "advanced": VerticalLayout {
+                            spacing: Metrics.s1;
+
+                            Text {
+                                text: "Connection URL";
+                                color: Theme.muted-fg;
+                                font-size: Metrics.text-sm;
+                                font-weight: 500;
+                            }
+
+                            HorizontalLayout {
+                                spacing: Metrics.s2;
+
+                                Rectangle {
+                                    height: Metrics.control-h;
+                                    border-radius: Metrics.radius;
+                                    background: Theme.muted;
+
+                                    Text {
+                                        x: Metrics.s2;
+                                        width: parent.width - 2 * Metrics.s2;
+                                        text: root.url;
+                                        color: Theme.foreground;
+                                        font-size: Metrics.text-sm;
+                                        font-family: Metrics.font-mono;
+                                        overflow: elide;
+                                    }
+                                }
+
+                                AppButton {
+                                    label: "Copy";
+                                    icon: "copy";
+                                    variant: "outline";
+                                    horizontal-stretch: 0;
+                                    clicked => { root.copy(root.url); }
+                                }
+                            }
+
+                            Text {
+                                text: "For nusadb-cli and the drivers. The password is never part of it.";
+                                color: Theme.muted-fg;
+                                font-size: Metrics.text-xs;
+                            }
+                        }
+                    }
+                }
+
+                // Messages and buttons
+                VerticalLayout {
+                    vertical-stretch: 0;
+                    alignment: end;
+                    padding-left: Metrics.s5;
+                    padding-right: Metrics.s5;
+                    padding-top: Metrics.s3;
+                    padding-bottom: Metrics.s4;
+                    spacing: Metrics.s3;
+
+                    if root.form-error != "": ResultBanner {
+                        state: "error";
+                        message: root.form-error;
+                    }
+
+                    if root.test-state != "idle": ResultBanner {
+                        state: root.test-state;
+                        message: root.test-message;
+                    }
+
+                    Rectangle {
+                        height: 1px;
+                        background: Theme.border;
+                    }
+
+                    HorizontalLayout {
+                        spacing: Metrics.s2;
+
+                        AppButton {
+                            label: root.test-state == "testing" ? "Testing…" : "Test connection";
+                            icon: "plug";
+                            variant: "outline";
+                            horizontal-stretch: 0;
+                            enabled: root.test-state != "testing";
+                            clicked => { root.test(); }
+                        }
+
+                        Rectangle { }
+
+                        AppButton {
+                            label: "Cancel";
+                            variant: "ghost";
+                            horizontal-stretch: 0;
+                            clicked => {
+                                root.form-open = false;
+                                root.reset();
+                            }
+                        }
+
+                        AppButton {
+                            label: root.editing ? "Save changes" : "Add server";
+                            horizontal-stretch: 0;
+                            min-width: 120px;
+                            clicked => { root.save(); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component ConnectionManager inherits Rectangle {
+    in property <[ServerRow]> servers;
+    in property <int> total;
+    in property <string> summary;
+    in property <ServerRow> current;
+    in property <int> focus-id: -1;
+    in property <int> selected-id: -1;
+    in-out property <bool> form-open: false;
 
     callback edit(int);
     callback duplicate(int);
@@ -875,15 +1436,10 @@ export component ConnectionManager inherits Rectangle {
     callback remove(int);
     callback connect(int);
     callback disconnect(int);
-    callback save();
-    callback test();
     callback reset();
-    callback draft-changed();
     callback filter(string, string);
     callback focus-server(int);
     callback new-query(int);
-    callback pick-file(string);
-    callback copy(string);
 
     property <string> query;
     property <string> env-filter;
@@ -902,10 +1458,6 @@ export component ConnectionManager inherits Rectangle {
     }
     changed list-width => { root.fit-columns(); }
     init => { root.fit-columns(); }
-    // "general" | "security" | "advanced"
-    property <string> form-tab: "general";
-    property <string> url: "nusadb://" + root.draft-user + "@" + root.draft-host + ":" + root.draft-port + "/" + root.draft-database
-        + (root.draft-tls ? "?tls=on" : "");
 
     background: Theme.background;
     min-width: 0px;
@@ -913,7 +1465,6 @@ export component ConnectionManager inherits Rectangle {
     clip: true;
 
     function open-form() {
-        root.form-tab = "general";
         root.form-open = true;
     }
 
@@ -1284,462 +1835,4 @@ export component ConnectionManager inherits Rectangle {
         }
     }
 
-    // ── Add / edit dialog ────────────────────────────────────────────────────
-    if root.form-open: Rectangle {
-        background: #00000066;
-
-        TouchArea { }
-
-        dialog := Rectangle {
-            width: min(680px, root.width - 48px);
-            height: min(600px, root.height - 40px);
-            border-radius: Metrics.radius-lg;
-            border-width: 1px;
-            border-color: Theme.border;
-            background: Theme.popover;
-            drop-shadow-blur: 24px;
-            drop-shadow-color: #00000055;
-            clip: true;
-
-            VerticalLayout {
-                // Title
-                HorizontalLayout {
-                    padding-left: Metrics.s5;
-                    padding-right: Metrics.s3;
-                    padding-top: Metrics.s4;
-                    spacing: Metrics.s2;
-
-                    VerticalLayout {
-                        spacing: 2px;
-                        horizontal-stretch: 1;
-
-                        Text {
-                            text: root.editing ? "Edit server" : "New server";
-                            color: Theme.foreground;
-                            font-size: Metrics.text-lg;
-                            font-weight: 600;
-                        }
-
-                        Text {
-                            text: root.editing && root.draft-name != "" ? root.draft-name : "Connection details for a NusaDB server";
-                            color: Theme.muted-fg;
-                            font-size: Metrics.text-sm;
-                            overflow: elide;
-                        }
-                    }
-
-                    VerticalLayout {
-                        alignment: start;
-                        horizontal-stretch: 0;
-
-                        AppButton {
-                            icon: "close";
-                            tooltip: "Close";
-                            variant: "ghost";
-                            size: "sm";
-                            clicked => {
-                                root.form-open = false;
-                                root.reset();
-                            }
-                        }
-                    }
-                }
-
-                // Tabs
-                Rectangle {
-                    height: 36px;
-
-                    Rectangle {
-                        y: parent.height - 1px;
-                        height: 1px;
-                        background: Theme.border;
-                    }
-
-                    HorizontalLayout {
-                        padding-left: Metrics.s4;
-                        alignment: start;
-
-                        FormTab {
-                            label: "General";
-                            on: root.form-tab == "general";
-                            picked => { root.form-tab = "general"; }
-                        }
-
-                        FormTab {
-                            label: "TLS and SSH";
-                            on: root.form-tab == "security";
-                            flagged: root.draft-tls || root.draft-ssh-on;
-                            picked => { root.form-tab = "security"; }
-                        }
-
-                        FormTab {
-                            label: "Advanced";
-                            on: root.form-tab == "advanced";
-                            picked => { root.form-tab = "advanced"; }
-                        }
-                    }
-                }
-
-                body := ScrollView {
-                    vertical-stretch: 1;
-
-                    VerticalLayout {
-                        width: body.visible-width;
-                        padding-left: Metrics.s5;
-                        padding-right: Metrics.s5;
-                        padding-top: Metrics.s4;
-                        padding-bottom: Metrics.s4;
-                        spacing: Metrics.s3;
-                        alignment: start;
-
-                        // ── General ──────────────────────────────────────────
-                        if root.form-tab == "general": HorizontalLayout {
-                            spacing: Metrics.s3;
-
-                            FormField {
-                                horizontal-stretch: 1;
-                                preferred-width: 100px;
-                                label: "Name";
-                                placeholder: "e.g. prod-jakarta";
-                                text <=> root.draft-name;
-                                edited => { root.draft-changed(); }
-                            }
-
-                            FormField {
-                                horizontal-stretch: 1;
-                                preferred-width: 100px;
-                                label: "Folder";
-                                placeholder: "Optional, e.g. Production";
-                                text <=> root.draft-folder;
-                                edited => { root.draft-changed(); }
-                            }
-                        }
-
-                        if root.form-tab == "general": HorizontalLayout {
-                            spacing: Metrics.s3;
-
-                            FormField {
-                                label: "Host";
-                                placeholder: "127.0.0.1 or db.example.com";
-                                mono: true;
-                                text <=> root.draft-host;
-                                edited => { root.draft-changed(); }
-                            }
-
-                            VerticalLayout {
-                                width: 110px;
-
-                                FormField {
-                                    label: "Port";
-                                    placeholder: "5678";
-                                    mono: true;
-                                    text <=> root.draft-port;
-                                    edited => { root.draft-changed(); }
-                                }
-                            }
-                        }
-
-                        if root.form-tab == "general": HorizontalLayout {
-                            spacing: Metrics.s3;
-
-                            FormField {
-                                horizontal-stretch: 1;
-                                preferred-width: 100px;
-                                label: "User";
-                                placeholder: "nusadb-root";
-                                mono: true;
-                                text <=> root.draft-user;
-                                edited => { root.draft-changed(); }
-                            }
-
-                            FormField {
-                                horizontal-stretch: 1;
-                                preferred-width: 100px;
-                                label: "Database";
-                                placeholder: "nusadb";
-                                mono: true;
-                                text <=> root.draft-database;
-                                edited => { root.draft-changed(); }
-                            }
-                        }
-
-                        if root.form-tab == "general": FormField {
-                            label: "Password";
-                            placeholder: "Empty for trust authentication";
-                            password: true;
-                            text <=> root.draft-password;
-                            edited => { root.draft-changed(); }
-                        }
-
-                        if root.form-tab == "general": HorizontalLayout {
-                            spacing: Metrics.s2;
-
-                            Toggle {
-                                label: "Save password in the system keychain";
-                                checked <=> root.draft-remember;
-                                toggled => { root.draft-changed(); }
-                            }
-
-                            Text {
-                                text: root.draft-remember ? "Never written to Studio's files." : "Otherwise kept for this session only.";
-                                color: Theme.muted-fg;
-                                font-size: Metrics.text-xs;
-                                vertical-alignment: center;
-                                horizontal-alignment: right;
-                                horizontal-stretch: 1;
-                                overflow: elide;
-                            }
-                        }
-
-                        if root.form-tab == "general": Text {
-                            text: "Environment";
-                            color: Theme.muted-fg;
-                            font-size: Metrics.text-sm;
-                            font-weight: 500;
-                        }
-
-                        if root.form-tab == "general": HorizontalLayout {
-                            spacing: Metrics.s2;
-
-                            EnvChoice {
-                                env: "prod";
-                                title: "Production";
-                                note: "Changes are confirmed first";
-                                active: root.draft-env == "prod";
-                                picked => {
-                                    root.draft-env = "prod";
-                                    root.draft-changed();
-                                }
-                            }
-
-                            EnvChoice {
-                                env: "staging";
-                                title: "Staging";
-                                note: "Shared test data";
-                                active: root.draft-env == "staging";
-                                picked => {
-                                    root.draft-env = "staging";
-                                    root.draft-changed();
-                                }
-                            }
-
-                            EnvChoice {
-                                env: "dev";
-                                title: "Development";
-                                note: "Local or personal";
-                                active: root.draft-env == "dev";
-                                picked => {
-                                    root.draft-env = "dev";
-                                    root.draft-changed();
-                                }
-                            }
-                        }
-
-                        // ── TLS and SSH ──────────────────────────────────────
-                        if root.form-tab == "security": Toggle {
-                            label: "Encrypt with TLS";
-                            checked <=> root.draft-tls;
-                            toggled => { root.draft-changed(); }
-                        }
-
-                        if root.form-tab == "security" && root.draft-tls: FileField {
-                            label: "CA certificate";
-                            placeholder: "/path/to/ca.pem";
-                            hint: "The PEM bundle the server certificate is checked against. There is no option to skip the check.";
-                            text <=> root.draft-ca-path;
-                            edited => { root.draft-changed(); }
-                            browse => { root.pick-file("ca"); }
-                        }
-
-                        if root.form-tab == "security" && !root.draft-tls: Text {
-                            text: "Without TLS, queries, results and the password exchange travel unencrypted. Fine on localhost or inside an SSH tunnel.";
-                            color: Theme.muted-fg;
-                            font-size: Metrics.text-xs;
-                            wrap: word-wrap;
-                        }
-
-                        if root.form-tab == "security": Rectangle {
-                            height: 1px;
-                            background: Theme.border;
-                        }
-
-                        if root.form-tab == "security": Toggle {
-                            label: "Connect through an SSH tunnel";
-                            checked <=> root.draft-ssh-on;
-                            toggled => { root.draft-changed(); }
-                        }
-
-                        if root.form-tab == "security" && !root.draft-ssh-on: Text {
-                            text: "For a server only reachable through a bastion host. Host and Port on the General tab are then as the SSH host sees them.";
-                            color: Theme.muted-fg;
-                            font-size: Metrics.text-xs;
-                            wrap: word-wrap;
-                        }
-
-                        if root.form-tab == "security" && root.draft-ssh-on: HorizontalLayout {
-                            spacing: Metrics.s3;
-
-                            FormField {
-                                label: "SSH host";
-                                placeholder: "bastion.example.com";
-                                mono: true;
-                                text <=> root.draft-ssh-host;
-                                edited => { root.draft-changed(); }
-                            }
-
-                            VerticalLayout {
-                                width: 110px;
-
-                                FormField {
-                                    label: "SSH port";
-                                    placeholder: "22";
-                                    mono: true;
-                                    text <=> root.draft-ssh-port;
-                                    edited => { root.draft-changed(); }
-                                }
-                            }
-                        }
-
-                        if root.form-tab == "security" && root.draft-ssh-on: FormField {
-                            label: "SSH user";
-                            placeholder: "ubuntu";
-                            mono: true;
-                            text <=> root.draft-ssh-user;
-                            edited => { root.draft-changed(); }
-                        }
-
-                        if root.form-tab == "security" && root.draft-ssh-on: FileField {
-                            label: "Private key file";
-                            placeholder: "~/.ssh/id_ed25519";
-                            hint: "Empty: the SSH agent or your default key.";
-                            text <=> root.draft-ssh-key;
-                            edited => { root.draft-changed(); }
-                            browse => { root.pick-file("key"); }
-                        }
-
-                        if root.form-tab == "security" && root.draft-ssh-on: FormField {
-                            label: "SSH password";
-                            placeholder: "Only for hosts without key login";
-                            hint: "Kept for this session only.";
-                            password: true;
-                            text <=> root.draft-ssh-password;
-                            edited => { root.draft-changed(); }
-                        }
-
-                        // ── Advanced ─────────────────────────────────────────
-                        if root.form-tab == "advanced": FormField {
-                            label: "Metrics endpoint";
-                            placeholder: "http://127.0.0.1:9100/metrics";
-                            hint: "The server's --metrics-listen address. The Monitor screen reads it.";
-                            mono: true;
-                            text <=> root.draft-metrics;
-                            edited => { root.draft-changed(); }
-                        }
-
-                        if root.form-tab == "advanced": VerticalLayout {
-                            spacing: Metrics.s1;
-
-                            Text {
-                                text: "Connection URL";
-                                color: Theme.muted-fg;
-                                font-size: Metrics.text-sm;
-                                font-weight: 500;
-                            }
-
-                            HorizontalLayout {
-                                spacing: Metrics.s2;
-
-                                Rectangle {
-                                    height: Metrics.control-h;
-                                    border-radius: Metrics.radius;
-                                    background: Theme.muted;
-
-                                    Text {
-                                        x: Metrics.s2;
-                                        width: parent.width - 2 * Metrics.s2;
-                                        text: root.url;
-                                        color: Theme.foreground;
-                                        font-size: Metrics.text-sm;
-                                        font-family: Metrics.font-mono;
-                                        overflow: elide;
-                                    }
-                                }
-
-                                AppButton {
-                                    label: "Copy";
-                                    icon: "copy";
-                                    variant: "outline";
-                                    horizontal-stretch: 0;
-                                    clicked => { root.copy(root.url); }
-                                }
-                            }
-
-                            Text {
-                                text: "For nusadb-cli and the drivers. The password is never part of it.";
-                                color: Theme.muted-fg;
-                                font-size: Metrics.text-xs;
-                            }
-                        }
-                    }
-                }
-
-                // Messages and buttons
-                VerticalLayout {
-                    vertical-stretch: 0;
-                    alignment: end;
-                    padding-left: Metrics.s5;
-                    padding-right: Metrics.s5;
-                    padding-bottom: Metrics.s4;
-                    spacing: Metrics.s3;
-
-                    if root.form-error != "": ResultBanner {
-                        state: "error";
-                        message: root.form-error;
-                    }
-
-                    if root.test-state != "idle": ResultBanner {
-                        state: root.test-state;
-                        message: root.test-message;
-                    }
-
-                    Rectangle {
-                        height: 1px;
-                        background: Theme.border;
-                    }
-
-                    HorizontalLayout {
-                        spacing: Metrics.s2;
-
-                        AppButton {
-                            label: root.test-state == "testing" ? "Testing…" : "Test connection";
-                            icon: "plug";
-                            variant: "outline";
-                            horizontal-stretch: 0;
-                            enabled: root.test-state != "testing";
-                            clicked => { root.test(); }
-                        }
-
-                        Rectangle { }
-
-                        AppButton {
-                            label: "Cancel";
-                            variant: "ghost";
-                            horizontal-stretch: 0;
-                            clicked => {
-                                root.form-open = false;
-                                root.reset();
-                            }
-                        }
-
-                        AppButton {
-                            label: root.editing ? "Save changes" : "Add server";
-                            horizontal-stretch: 0;
-                            min-width: 120px;
-                            clicked => { root.save(); }
-                        }
-                    }
-                }
-            }
-        }
-    }
 }

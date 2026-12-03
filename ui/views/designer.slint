@@ -147,6 +147,16 @@ export component Designer inherits Rectangle {
         spacing: Metrics.s3;
         padding: Metrics.s5;
 
+        HorizontalLayout {
+            alignment: center;
+
+            Icon {
+                name: "columns";
+                size: 28px;
+                tint: Theme.muted-fg;
+            }
+        }
+
         Text {
             text: "Design a table";
             color: Theme.foreground;
@@ -352,9 +362,17 @@ export component Designer inherits Rectangle {
             alignment: start;
 
             for t[i] in [{ id: "columns", label: "Columns", n: root.columns.length }, { id: "indexes", label: "Indexes", n: root.indexes.length }, { id: "fks", label: "Foreign keys", n: root.fks.length }]: Rectangle {
-                width: tab-text.preferred-width + 24px;
+                // Sized by the bold label, so picking a tab does not move the others.
+                width: tab-sizer.preferred-width + 24px;
 
-                tab-text := Text {
+                tab-sizer := Text {
+                    visible: false;
+                    text: t.label + "  " + t.n;
+                    font-size: Metrics.text-sm;
+                    font-weight: 600;
+                }
+
+                Text {
                     text: t.label + "  " + t.n;
                     color: root.tab == t.id ? Theme.foreground : Theme.muted-fg;
                     font-size: Metrics.text-sm;

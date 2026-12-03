@@ -322,16 +322,35 @@ impl ChartChoice {
             Kind::Map => {
                 // Regions when a column names provinces or countries, else latitude and
                 // longitude columns, else what is picked if it looks like positions.
-                if let Some(c) = chart::region_column(result) {
+                if let Some(shape) = chart::geojson_column(result) {
+                    // Shapes from the data: named by the first other text column.
                     self.map_points = false;
-                    self.x = Some(c);
+                    self.x = (0..result.columns.len())
+                        .find(|i| *i != shape && !is_num(Some(*i)))
+                        .or(Some(shape));
                     if !is_num(self.y) {
                         self.y = first_numeric(None);
+                    }
+                } else if let Some(c) = chart::region_column(result) {
+                    self.map_points = false;
+                    self.x = Some(c);
+                    // The value is a measure, never the latitude or longitude beside it.
+                    let position = chart::position_columns(result);
+                    let is_position = |i: Option<usize>| {
+                        position.is_some_and(|(a, b)| i == Some(a) || i == Some(b))
+                    };
+                    if !is_num(self.y) || is_position(self.y) {
+                        self.y = numeric.iter().copied().find(|i| !is_position(Some(*i)));
                     }
                 } else if let Some((lat, lon)) = chart::position_columns(result) {
                     self.map_points = true;
                     self.x = Some(lat);
                     self.y = Some(lon);
+                    // Dots sized by the first other number, as a map of sales or counts wants.
+                    if self.size.is_none() {
+                        self.size = (0..result.columns.len())
+                            .find(|i| *i != lat && *i != lon && is_num(Some(*i)));
+                    }
                 } else {
                     self.map_points = self
                         .x
@@ -372,7 +391,31 @@ impl Controller {
                 .or_else(|| numeric.first().copied())
                 .or(Some(0));
             choice.y = numeric.iter().copied().find(|i| Some(*i) != choice.x);
-            let kind = if time.is_some() && choice.y.is_some() {
+            // Over time, a short text column (a ticker, a region) splits the line: adding up
+            // the prices of two tickers per moment says nothing.
+            if time.is_some() {
+                choice.series = (0..result.columns.len()).find(|i| {
+                    !numeric.contains(i) && Some(*i) != time && {
+                        let mut seen = std::collections::HashSet::new();
+                        result
+                            .rows
+                            .iter()
+                            .take(2000)
+                            .filter_map(|r| r.get(*i).cloned().flatten())
+                            .all(|v| {
+                                seen.insert(v);
+                                seen.len() <= 12
+                            })
+                    }
+                });
+            }
+            // Positions or shapes read best on a map.
+            let mappable = chart::geojson_column(&result).is_some()
+                || chart::position_columns(&result)
+                    .is_some_and(|(lat, lon)| chart::looks_like_points(&result, lat, Some(lon)));
+            let kind = if mappable {
+                Kind::Map
+            } else if time.is_some() && choice.y.is_some() {
                 Kind::Line
             } else if label.is_none() && numeric.len() == 1 {
                 Kind::Histogram
@@ -439,10 +482,19 @@ impl Controller {
                             if let Some((lat, lon)) = chart::position_columns(r) {
                                 c.x = Some(lat);
                                 c.y = Some(lon);
+                                if c.size.is_none() {
+                                    c.size = numeric_columns(r)
+                                        .into_iter()
+                                        .find(|i| *i != lat && *i != lon);
+                                }
                             }
                         } else if let Some(col) = chart::region_column(r) {
+                            let position = chart::position_columns(r);
                             c.x = Some(col);
-                            c.y = numeric_columns(r).into_iter().find(|i| Some(*i) != c.x);
+                            c.y = numeric_columns(r).into_iter().find(|i| {
+                                Some(*i) != c.x
+                                    && !position.is_some_and(|(a, b)| *i == a || *i == b)
+                            });
                         }
                     }
                 },

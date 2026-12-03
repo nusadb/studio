@@ -100,6 +100,8 @@ impl Controller {
                 SharedString::new()
             },
             metrics: profile.metrics.as_str().into(),
+            read_only: p.read_only,
+            init_sql: p.init_sql.as_str().into(),
         }
     }
 
@@ -184,7 +186,10 @@ impl Controller {
 
     pub(super) fn focus_server(&self, window: &AppWindow, id: i32) {
         self.server_focus.set(u32::try_from(id).ok());
-        self.publish(window);
+        // Only the details panel changes: rebuilding the list would swallow the click on a
+        // row's button that picked the row.
+        let store = self.store.borrow();
+        self.publish_server_focus(window, &store);
     }
 
     /// "New query": a fresh editor tab on the server's login database, connecting first.
@@ -321,9 +326,12 @@ impl Controller {
         };
         let mut draft = ServerDraft::from_profile(&profile);
         draft.name = format!("{} copy", profile.name);
+        // A copy is a new connection: its passwords are asked for again, not carried over.
+        draft.password.clear();
+        draft.ssh_password.clear();
+        draft.remember = false;
         self.reset_form(window);
         write_draft(window, &draft);
-        window.set_screen("connections".into());
         window.set_server_form_open(true);
     }
 

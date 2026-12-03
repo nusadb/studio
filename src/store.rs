@@ -46,6 +46,12 @@ struct SavedServer {
     ssh_user: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     ssh_key: String,
+    /// Only statements that read are allowed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    read_only: bool,
+    /// Bootstrap statements run on every new session.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    init_sql: String,
 }
 
 impl SavedServer {
@@ -137,6 +143,8 @@ impl ServerStore {
                     ssh: tunnel,
                     tls: server.tls,
                     ca_path: server.ca_path,
+                    read_only: server.read_only,
+                    init_sql: server.init_sql,
                 },
                 metrics: server.metrics,
                 remember: server.remember_password,
@@ -190,6 +198,8 @@ impl ServerStore {
                     .as_ref()
                     .map(|t| t.key_path.clone())
                     .unwrap_or_default(),
+                read_only: p.params.read_only,
+                init_sql: p.params.init_sql.clone(),
             })
             .collect();
         if let Some(dir) = path.parent() {
@@ -244,6 +254,8 @@ impl ServerStore {
                     .as_ref()
                     .map(|t| t.key_path.clone())
                     .unwrap_or_default(),
+                read_only: p.params.read_only,
+                init_sql: p.params.init_sql.clone(),
             })
             .collect();
         serde_json::to_string_pretty(&saved)
@@ -281,6 +293,8 @@ impl ServerStore {
                     ssh: tunnel,
                     tls: server.tls,
                     ca_path: server.ca_path,
+                    read_only: server.read_only,
+                    init_sql: server.init_sql,
                 },
                 metrics: server.metrics,
                 remember: false,
@@ -461,6 +475,40 @@ mod tests {
         assert!(only.params.password.is_empty());
         assert_eq!(only.last_used, Some(1_700_000_000));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_exported_list_imports_once_and_carries_no_password() {
+        let mut here = ServerStore::new();
+        let mut prod = valid("prod", "10.0.0.1");
+        prod.params.password = "hunter2".to_owned();
+        prod.remember = true;
+        prod.environment = Environment::Prod;
+        prod.folder = "Jakarta".to_owned();
+        here.insert(prod);
+        here.insert(valid("dev", "10.0.0.2"));
+
+        let text = here.export_json().unwrap();
+        assert!(
+            !text.contains("hunter2"),
+            "an export must not carry a password"
+        );
+        assert!(!text.contains("remember_password\": true"));
+
+        let mut there = ServerStore::new();
+        there.insert(valid("dev", "10.0.0.2"));
+        assert_eq!(there.import_json(&text).unwrap(), 1, "dev is already there");
+        assert_eq!(
+            there.import_json(&text).unwrap(),
+            0,
+            "a second import adds nothing"
+        );
+        let prod = there.all().find(|p| p.name == "prod").unwrap();
+        assert_eq!(prod.environment, Environment::Prod);
+        assert_eq!(prod.folder, "Jakarta");
+        assert!(prod.params.password.is_empty());
+        assert!(!prod.remember);
+        assert!(there.import_json("not a list").is_err());
     }
 
     #[test]

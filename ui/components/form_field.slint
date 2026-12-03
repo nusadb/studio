@@ -13,6 +13,10 @@ export component FormField inherits VerticalLayout {
     in-out property <string> text;
     callback edited();
 
+    public function focus-input() {
+        field.focus-input();
+    }
+
     spacing: Metrics.s1;
 
     Text {
@@ -22,7 +26,7 @@ export component FormField inherits VerticalLayout {
         font-weight: 500;
     }
 
-    TextField {
+    field := TextField {
         text <=> root.text;
         placeholder: root.placeholder;
         password: root.password;

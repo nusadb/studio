@@ -172,6 +172,18 @@ pub fn install(window: &AppWindow, controller: Rc<Controller>) {
     });
     bind_global!(crate::ui::VectorStore, on_open_sql, |c, w| c
         .vectors_open_sql(&w));
+    bind_global!(crate::ui::SearchStore, on_toggle, |c, w, i| c
+        .search_toggle(&w, i));
+    bind_global!(crate::ui::SearchStore, on_search, |c, w| c.search_run(&w));
+    bind_global!(crate::ui::SearchStore, on_open_sql, |c, w| c
+        .search_open_sql(&w));
+    bind_global!(
+        crate::ui::SearchStore,
+        on_copy_cells,
+        |c, w, r1, c1, r2, c2, h| {
+            c.search_copy(&w, r1, c1, r2, c2, h);
+        }
+    );
     bind_global!(
         crate::ui::VectorStore,
         on_copy_cells,
@@ -265,6 +277,61 @@ pub fn install(window: &AppWindow, controller: Rc<Controller>) {
         if let Ok(at) = usize::try_from(at) {
             c.reveal_at(&w, at);
         }
+    });
+    bind!(on_grid_column_moved, |c, w, from, to| {
+        if let (Ok(from), Ok(to)) = (usize::try_from(from), usize::try_from(to)) {
+            c.column_moved(&w, super::grid_view::Which::Query, from, to);
+        }
+    });
+    bind!(on_data_column_moved, |c, w, from, to| {
+        if let (Ok(from), Ok(to)) = (usize::try_from(from), usize::try_from(to)) {
+            c.column_moved(&w, super::grid_view::Which::Data, from, to);
+        }
+    });
+    bind!(on_grid_find, |c, w, text, mode| c.grid_find(
+        &w,
+        super::grid_view::Which::Query,
+        &text,
+        &mode
+    ));
+    bind!(on_data_grid_find, |c, w, text, mode| c.grid_find(
+        &w,
+        super::grid_view::Which::Data,
+        &text,
+        &mode
+    ));
+    bind!(on_outline_search, |c, w, t| c.outline_filter(&w, &t));
+    bind!(on_outline_pick, |c, w, i| {
+        if let Ok(i) = usize::try_from(i) {
+            c.outline_pick(&w, i);
+        }
+    });
+    bind!(on_values_search, |c, w, t| c.values_search(&w, &t));
+    bind!(on_values_toggle, |c, w, i| {
+        if let Ok(i) = usize::try_from(i) {
+            c.values_toggle(&w, i);
+        }
+    });
+    bind!(on_values_all, |c, w, on| c.values_all(&w, on));
+    bind!(on_values_apply, |c, w| c.values_apply(&w));
+    bind!(on_values_close, |c, w| c.values_close(&w));
+    bind!(on_script_start, |c, w| c.script_start(&w));
+    bind!(on_script_stop, |c, w| c.script_stop(&w));
+    bind!(on_script_close, |c, w| c.script_close(&w));
+    bind!(on_script_edit, |c, w| c.script_edit(&w));
+    bind!(on_poll_progress, |_c, w| {
+        let (done, total) = crate::progress::get();
+        w.set_run_done(i32::try_from(done).unwrap_or(i32::MAX));
+        w.set_run_total(i32::try_from(total).unwrap_or(i32::MAX));
+    });
+    bind!(on_edit_command, |c, w, cmd, text, anchor, caret| {
+        c.edit_command(
+            &w,
+            cmd.as_str(),
+            text.as_str(),
+            usize::try_from(anchor).unwrap_or(0),
+            usize::try_from(caret).unwrap_or(0),
+        );
     });
     bind!(on_sql_edited, |c, w, text, caret| {
         c.sql_edited(&w, text.as_str(), usize::try_from(caret).unwrap_or(0));
@@ -492,6 +559,7 @@ pub fn install(window: &AppWindow, controller: Rc<Controller>) {
     bind!(on_cmp_toggle_all, |c, w, on| c.compare_toggle_all(&w, on));
     bind!(on_cmp_open_script, |c, w| c.compare_open(&w));
     bind!(on_cmp_copy_script, |c, w| c.compare_copy(&w));
+    bind!(on_cmp_transfer, |c, w| c.transfer_start(&w));
     bind!(on_erd_pick_schema, |c, w, schema| c
         .erd_pick_schema(&w, &schema));
     bind!(on_erd_select, |c, w, row| c.erd_select(&w, row));
@@ -530,6 +598,37 @@ pub fn install(window: &AppWindow, controller: Rc<Controller>) {
         c.monitor_tick(&w);
     });
     bind!(on_mon_edit_endpoint, |c, w| c.monitor_edit_endpoint(&w));
+    bind_global!(crate::ui::MonitorStore, on_pick_interval, |c, w, i| {
+        w.global::<crate::ui::MonitorStore>().set_interval(i);
+        c.monitor_tick(&w);
+    });
+    bind_global!(crate::ui::MonitorStore, on_pick_server, |c, w, id| c
+        .monitor_pick_server(&w, id));
+    bind_global!(crate::ui::MonitorStore, on_filter_changed, |c, w| {
+        c.monitor_fleet_publish(&w);
+        c.monitor_chart(&w);
+    });
+    bind_global!(crate::ui::MonitorStore, on_pick_compare, |c, w, on| {
+        w.global::<crate::ui::MonitorStore>().set_compare(on);
+        c.monitor_chart(&w);
+    });
+    bind_global!(crate::ui::MonitorStore, on_pick_window, |c, w, i| {
+        w.global::<crate::ui::MonitorStore>().set_window(i);
+        c.monitor_chart(&w);
+    });
+    bind_global!(crate::ui::MonitorStore, on_pick_metric, |c, w, i| {
+        w.global::<crate::ui::MonitorStore>().set_metric(i);
+        c.monitor_chart(&w);
+    });
+    bind_global!(crate::ui::MonitorStore, on_cancel_session, |c, w, i| c
+        .monitor_cancel(&w, i));
+    bind_global!(crate::ui::MonitorStore, on_refresh_settings, |c, w| c
+        .monitor_settings(&w));
+    bind_global!(crate::ui::MonitorStore, on_copy_raw, |c, w| {
+        let raw = w.global::<crate::ui::MonitorStore>().get_raw();
+        let _ = &c;
+        w.invoke_copy_text(raw);
+    });
     bind!(on_mon_retry, |c, w| c.monitor_retry(&w));
     bind!(on_mon_refresh_xacts, |c, w| c.monitor_xacts(&w));
     bind!(on_mon_xact, |c, w, row, action| {
@@ -542,7 +641,7 @@ pub fn install(window: &AppWindow, controller: Rc<Controller>) {
         let handler = Rc::clone(&controller);
         controller.monitor_timer.start(
             slint::TimerMode::Repeated,
-            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(1),
             move || {
                 if let Some(w) = weak.upgrade() {
                     handler.monitor_tick(&w);
@@ -725,6 +824,12 @@ pub fn install(window: &AppWindow, controller: Rc<Controller>) {
         let id = u32::try_from(id).unwrap_or_else(|_| c.active_tab.get());
         c.close_tab_checked(&w, id);
     });
+    bind!(on_tab_command, |c, w, command, id| {
+        if let Ok(id) = u32::try_from(id) {
+            c.tab_command(&w, &command, id);
+        }
+    });
+    bind!(on_toggle_pin_part, |c, w| c.toggle_pin_part(&w));
     bind!(on_file_open, |c, w| c.file_open(&w));
     bind!(on_find_changed, |c, w, text, case| c
         .find_changed(&w, &text, case));
@@ -753,6 +858,20 @@ pub fn install(window: &AppWindow, controller: Rc<Controller>) {
         .data_cell_set(&w, edits::Value::Default));
     bind!(on_data_cell_revert, |c, w| c.data_cell_revert(&w));
     bind!(on_data_open_in_query, |c, w| c.data_open_in_query(&w));
+    bind!(on_page_edit_structure, |c, w| {
+        let node = c.page.borrow().clone();
+        if let Some(node) = node {
+            c.design_edit(&w, &node);
+        }
+    });
+    bind!(on_page_refresh, |c, w| {
+        let node = c.page.borrow().clone();
+        if let Some(node) = node {
+            c.info.borrow_mut().remove(&node.id());
+            c.load_info(&w, &node);
+            c.publish_page(&w);
+        }
+    });
 
     bind!(on_server_filter, |c, w, text, env| c
         .server_filter(&w, &text, &env));

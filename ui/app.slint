@@ -19,20 +19,20 @@ import "fonts/JetBrainsMonoNL-Medium.ttf";
 import "fonts/JetBrainsMonoNL-Italic.ttf";
 
 import { Palette } from "std-widgets.slint";
-import { Theme, Metrics, Prefs, SettingsFind, EditorWrap, PaletteStore, DragText, CellPreview, GridHelp, RecordStore, RecordField } from "theme.slint";
-export { Prefs, SettingsFind, EditorWrap, PaletteStore, DragText, CellPreview, GridHelp, RecordStore }
+import { Theme, Metrics, Prefs, SettingsFind, EditorWrap, PaletteStore, DragText, CellPreview, GridHelp, RecordStore, RecordField, EditorFocus } from "theme.slint";
+export { Prefs, SettingsFind, EditorWrap, PaletteStore, DragText, CellPreview, GridHelp, RecordStore, EditorFocus }
 import { Keys } from "keys.slint";
 import { Icon } from "components/icon.slint";
 import { AppButton } from "components/app_button.slint";
 export { Keys }
-import { ProfileStore, VectorStore, PivotStore, SelectionStore, ChartStore } from "stores.slint";
-export { ProfileStore, VectorStore, PivotStore, SelectionStore, ChartStore }
+import { ProfileStore, VectorStore, SearchStore, MonitorStore, PivotStore, SelectionStore, ChartStore } from "stores.slint";
+export { ProfileStore, VectorStore, SearchStore, MonitorStore, PivotStore, SelectionStore, ChartStore }
 import {
     ServerRow, TreeRow, Property, SqlLayer, GridColumn, GridCell, GridRow, MessageRow, ResultPart, ChartBar, ChartPoint, ChartTick, ChartSlice, HistoryRow,
     PlanRow, QueryTabRow, CompletionRow, DesignColumn, DesignIndex, InspectorSection,
     SecRole, SecMember, SecGrantRow, SecTable, SecPolicy, MonTile, MonDb, MonXact,
     DetailTab, DetailRow, DetailSection, ErdColumn, ErdBox, NotifyRow, ImportColumn,
-    ProfileBar, ProfileCard, CorrCell, CorrRow, VectorColumn, PaletteItem, DesignFk, CompareRow
+    ProfileBar, ProfileCard, CorrCell, CorrRow, VectorColumn, PaletteItem, DesignFk, CompareRow, ValueChoice, OutlineRow
 } from "models.slint";
 import { ImportDialog } from "views/import_dialog.slint";
 import { PromptDialog } from "views/prompt_dialog.slint";
@@ -48,9 +48,12 @@ import { Inspector } from "views/inspector.slint";
 import { Workspace } from "views/workspace.slint";
 import { DataView } from "views/data_view.slint";
 import { Designer } from "views/designer.slint";
-import { ConnectionManager } from "views/connection_manager.slint";
+import { ConnectionManager, ServerFormDialog } from "views/connection_manager.slint";
 import { StatusBar } from "views/status_bar.slint";
 import { ConfirmDialog } from "views/confirm_dialog.slint";
+import { ScriptDialog } from "views/script_dialog.slint";
+import { ValuesDialog } from "views/values_dialog.slint";
+import { OutlineDialog } from "views/outline_dialog.slint";
 import { Tip } from "components/tooltip.slint";
 
 // Re-exported so the generated Rust bindings expose the row structs and the theme switch.
@@ -71,20 +74,28 @@ global MenuGlyph {
         if (label == "Pin to top" || label == "Unpin") { return "star"; }
         if (label == "New query here" || label == "Query in editor") { return "code"; }
         if (label == "Browse data") { return "table"; }
-        if (label == "Details" || label == "Server details") { return "info"; }
+        if (label == "Details" || label == "Open system info") { return "info"; }
         if (label == "Import data…") { return "upload"; }
         if (label == "Export as SQL…") { return "download"; }
+        if (label == "Run SQL file…") { return "upload"; }
+        if (label == "Export data…") { return "download"; }
+        if (label == "Generate SQL" || label == "SELECT" || label == "INSERT" || label == "UPDATE" || label == "DELETE" || label == "DDL") { return "code"; }
         if (label == "Show DDL" || label == "Open definition") { return "code"; }
         if (label == "Refresh data" || label == "Refresh") { return "refresh"; }
         if (label == "ER diagram") { return "network"; }
         if (label == "Compare with…") { return "branch"; }
+        if (label == "Transfer data…") { return "upload"; }
         if (label == "Roles & security…" || label == "Privileges & policies…") { return "shield"; }
-        if (label == "Activity monitor") { return "monitor"; }
+        if (label == "New role…") { return "plus"; }
+        if (label == "Open server monitor") { return "monitor"; }
         if (label == "Copy name" || label == "Copy column names") { return "copy"; }
         if (label == "Drop…" || label == "Truncate…" || label == "Remove server…") { return "trash"; }
         if (label == "New database…") { return "database"; }
         if (label == "New schema…") { return "schema"; }
         if (label == "New view…") { return "view"; }
+        if (label == "New materialized view…") { return "matview"; }
+        if (label == "New sequence…") { return "sequence"; }
+        if (label == "New function…") { return "function"; }
         if (label == "New table…" || label == "Duplicate…") { return "table"; }
         if (label == "Add column…" || label == "Create") { return "plus"; }
         if (label == "SQL Editor") { return "code"; }
@@ -172,6 +183,7 @@ export component AppWindow inherits Window {
     in property <[ResultPart]> result-parts;
     in property <int> result-part;
     callback pick-part(int);
+    callback toggle-pin-part();
     // Editor / results split on the Query screen, remembered in settings.json.
     in-out property <float> editor-share: 0.42;
     callback split-moved(float);
@@ -337,6 +349,8 @@ export component AppWindow inherits Window {
     callback cmp-toggle-all(bool);
     callback cmp-open-script();
     callback cmp-copy-script();
+    callback cmp-transfer();
+    in property <bool> cmp-moving;
 
     // Import
     in property <bool> imp-open;
@@ -422,15 +436,10 @@ export component AppWindow inherits Window {
     callback mon-xact(int, string);
     callback design-reset();
 
-    // ── Connection state (top bar) ───────────────────────────────────────────
-    in property <bool> connected: false;
-    in property <string> connection-label: "Not connected";
-    in property <string> connection-status: "disconnected";
+    // ── Connection environment (top bar) ─────────────────────────────────────
     in property <string> connection-env;
 
     // ── Status bar ───────────────────────────────────────────────────────────
-    in property <string> status-server: "Not connected";
-    in property <string> status-database;
     in property <string> status-rows;
     in property <string> status-timing;
     in property <string> version: "0.1.0";
@@ -460,6 +469,8 @@ export component AppWindow inherits Window {
     in-out property <string> draft-ssh-user;
     in-out property <string> draft-ssh-key;
     in-out property <string> draft-ssh-password;
+    in-out property <bool> draft-read-only;
+    in-out property <string> draft-init-sql;
     in-out property <bool> server-form-open;
     in-out property <bool> draft-remember;
 
@@ -504,6 +515,54 @@ export component AppWindow inherits Window {
     callback complete-cancel();
     callback run-script();
     callback explain-current(int, int);
+    callback edit-command(string, string, int, int);
+    in property <int> run-done;
+    in property <int> run-total;
+    callback poll-progress();
+
+    // Outline of the script (Ctrl+Shift+O).
+    in-out property <bool> outline-open;
+    in property <[OutlineRow]> outline-items;
+    in property <string> outline-note;
+    callback outline-search(string);
+    callback outline-pick(int);
+
+    // Filter by values…
+    in-out property <bool> values-open;
+    in property <string> values-column;
+    in property <[ValueChoice]> values-items;
+    in property <string> values-note;
+    in property <int> values-ticked;
+    in property <bool> values-loading;
+    callback values-search(string);
+    callback values-toggle(int);
+    callback values-all(bool);
+    callback values-apply();
+    callback values-close();
+
+    // Run SQL file…
+    in-out property <bool> script-open;
+    in property <string> script-name;
+    in property <string> script-path;
+    in property <string> script-size;
+    in property <string> script-target;
+    in property <bool> script-prod;
+    in property <int> script-done;
+    in property <int> script-total;
+    in property <int> script-ok;
+    in property <int> script-failed;
+    in property <string> script-state;
+    in property <string> script-elapsed;
+    in property <bool> script-editable;
+    in property <[string]> script-errors;
+    in property <string> script-note;
+    callback script-start();
+    callback script-stop();
+    callback script-close();
+    callback script-edit();
+    in property <bool> caret-focus;
+    // "Ln 3, Col 12" of the editor's caret, for the status bar.
+    in property <string> caret-place;
     callback run-current(int, int);
     callback stop-script();
     callback txn(string);
@@ -512,12 +571,15 @@ export component AppWindow inherits Window {
     callback favourite-save();
     callback tab-select(int);
     callback tab-close(int);
+    callback tab-command(string, int);
     callback grid-sort(int);
     callback grid-cell(int, int);
     callback grid-close-cell();
     callback pick-history(int);
     // Column widths (drag a header edge, double-click to fit) and copying a cell.
     callback grid-column-resized(int, length);
+    in property <[int]> grid-column-order;
+    callback grid-column-moved(int, int);
     callback grid-column-fit(int);
     // Row of the selected node in the navigator, for the keyboard's menu key; -1 for none.
     in property <int> tree-selected-index: -1;
@@ -525,10 +587,15 @@ export component AppWindow inherits Window {
     in-out property <string> settings-section: "general";
     // When a dialog, the palette or a menu closes, the keyboard goes back to the window, so
     // shortcuts such as Ctrl+K keep working.
-    property <bool> overlay-open: PaletteStore.open || RecordStore.open || root.prompt-open || root.confirm-open || root.menu-open;
+    property <bool> overlay-open: PaletteStore.open || RecordStore.open || root.prompt-open || root.confirm-open || root.menu-open || root.script-open || root.values-open || root.outline-open;
     changed overlay-open => {
         if (!self.overlay-open) {
-            app-keys.focus();
+            if (EditorFocus.wanted) {
+                EditorFocus.wanted = false;
+                EditorFocus.serial += 1;
+            } else {
+                app-keys.focus();
+            }
         }
     }
     // The command palette's entries for the current search.
@@ -546,12 +613,21 @@ export component AppWindow inherits Window {
         }
     }
     callback grid-action(string, int, int, int, int);
+    // Find in results of the Query grid and the Data grid.
+    callback grid-find(string, string);
+    callback data-grid-find(string, string);
+    in property <string> grid-find-status;
+    in property <string> data-find-status;
+    in property <int> grid-reveal-request;
+    in property <int> data-reveal-request;
     callback grid-paste(int, int, string);
     pure callback grid-col-at(length) -> int;
     in property <bool> grid-has-hidden;
     in-out property <int> grid-anchor-row: -1;
     in-out property <int> grid-anchor-col: -1;
     callback data-column-resized(int, length);
+    in property <[int]> data-column-order;
+    callback data-column-moved(int, int);
     callback data-column-fit(int);
     callback data-grid-action(string, int, int, int, int);
     callback data-paste(int, int, string);
@@ -579,6 +655,8 @@ export component AppWindow inherits Window {
     callback data-next();
     callback data-reload();
     callback data-open-in-query();
+    callback page-edit-structure();
+    callback page-refresh();
     // Object page tabs (Data, Columns, Indexes…, DDL).
     in property <[DetailTab]> data-tabs;
     in-out property <string> data-tab: "data";
@@ -710,14 +788,8 @@ export component AppWindow inherits Window {
 
         VerticalLayout {
             TopBar {
-                connection-label: root.connection-label;
-                connection-status: root.connection-status;
-                connected: root.connected;
                 env: root.connection-env;
                 vertical-stretch: 0;
-                open-connections => {
-                    root.screen = "connections";
-                }
                 inspector-visible: root.inspector-visible;
                 inspector-available: root.screen == "workspace" || root.screen == "datagrid" || root.screen == "designer";
                 toggle-inspector => {
@@ -764,8 +836,8 @@ export component AppWindow inherits Window {
                         root.filter-changed(text);
                     }
                     new-server => {
-                        root.screen = "connections";
                         root.reset-form();
+                        root.server-form-open = true;
                     }
                     refresh => {
                         root.refresh-tree();
@@ -792,6 +864,7 @@ export component AppWindow inherits Window {
                         split-moved(share) => {
                             root.split-moved(share);
                         }
+                        toggle-pin => { root.toggle-pin-part(); }
                         pick-part(i) => {
                             root.pick-part(i);
                         }
@@ -813,8 +886,13 @@ export component AppWindow inherits Window {
                         results-error: root.results-error;
                         cell-staged: root.results-cell-staged;
                         column-resized(c, w) => { root.grid-column-resized(c, w); }
+                        column-order: root.grid-column-order;
+                        column-moved(c, p) => { root.grid-column-moved(c, p); }
                         column-fit(c) => { root.grid-column-fit(c); }
                         grid-action(n, r1, c1, r2, c2) => { root.grid-action(n, r1, c1, r2, c2); }
+                        grid-find(t, m) => { root.grid-find(t, m); }
+                        grid-find-status: root.grid-find-status;
+                        grid-reveal-request: root.grid-reveal-request;
                         paste-text(r, c, t) => { root.grid-paste(r, c, t); }
                         col-at(x) => { return root.grid-col-at(x); }
                         has-hidden: root.grid-has-hidden;
@@ -880,6 +958,9 @@ export component AppWindow inherits Window {
                         tab-select(id) => {
                             root.tab-select(id);
                         }
+                        tab-command(c, id) => {
+                            root.tab-command(c, id);
+                        }
                         tab-close(id) => {
                             root.tab-close(id);
                         }
@@ -903,6 +984,13 @@ export component AppWindow inherits Window {
                         caret-moved(at) => {
                             root.sql-caret(at);
                         }
+                        edit-command(cmd, text, anchor, caret) => {
+                            root.edit-command(cmd, text, anchor, caret);
+                        }
+                        caret-focus: root.caret-focus;
+                        run-done: root.run-done;
+                        run-total: root.run-total;
+                        poll-progress => { root.poll-progress(); }
                         edited(text, caret) => {
                             root.sql-edited(text, caret);
                         }
@@ -1023,8 +1111,13 @@ export component AppWindow inherits Window {
                             root.data-cell-revert();
                         }
                         column-resized(c, w) => { root.data-column-resized(c, w); }
+                        column-order: root.data-column-order;
+                        column-moved(c, p) => { root.data-column-moved(c, p); }
                         column-fit(c) => { root.data-column-fit(c); }
                         grid-action(n, r1, c1, r2, c2) => { root.data-grid-action(n, r1, c1, r2, c2); }
+                        grid-find(t, m) => { root.data-grid-find(t, m); }
+                        grid-find-status: root.data-find-status;
+                        grid-reveal-request: root.data-reveal-request;
                         paste-text(r, c, t) => { root.data-paste(r, c, t); }
                         col-at(x) => { return root.data-col-at(x); }
                         has-hidden: root.data-has-hidden;
@@ -1051,6 +1144,8 @@ export component AppWindow inherits Window {
                         reload => {
                             root.data-reload();
                         }
+                        edit-structure => { root.page-edit-structure(); }
+                        refresh-details => { root.page-refresh(); }
                         open-in-query => {
                             root.data-open-in-query();
                         }
@@ -1176,6 +1271,8 @@ export component AppWindow inherits Window {
                     }
 
                     if root.screen == "compare": CompareView {
+                        moving: root.cmp-moving;
+                        transfer => { root.cmp-transfer(); }
                         mode: root.cmp-mode;
                         databases: root.cmp-databases;
                         source: root.cmp-source;
@@ -1285,32 +1382,7 @@ export component AppWindow inherits Window {
                         filter(text, env) => { root.server-filter(text, env); }
                         focus-server(id) => { root.focus-server(id); }
                         new-query(id) => { root.server-new-query(id); }
-                        pick-file(which) => { root.pick-form-file(which); }
-                        copy(text) => { root.copy-text(text); }
                         selected-id: root.selected-id;
-                        editing: root.editing;
-                        form-open <=> root.server-form-open;
-                        test-state: root.test-state;
-                        test-message: root.test-message;
-                        form-error: root.form-error;
-                        draft-name <=> root.draft-name;
-                        draft-host <=> root.draft-host;
-                        draft-port <=> root.draft-port;
-                        draft-user <=> root.draft-user;
-                        draft-password <=> root.draft-password;
-                        draft-database <=> root.draft-database;
-                        draft-env <=> root.draft-env;
-                        draft-tls <=> root.draft-tls;
-                        draft-ca-path <=> root.draft-ca-path;
-                        draft-metrics <=> root.draft-metrics;
-                        draft-folder <=> root.draft-folder;
-                    draft-ssh-on <=> root.draft-ssh-on;
-                    draft-ssh-host <=> root.draft-ssh-host;
-                    draft-ssh-port <=> root.draft-ssh-port;
-                    draft-ssh-user <=> root.draft-ssh-user;
-                    draft-ssh-key <=> root.draft-ssh-key;
-                    draft-ssh-password <=> root.draft-ssh-password;
-                        draft-remember <=> root.draft-remember;
                         edit(id) => {
                             root.edit-server(id);
                         }
@@ -1332,17 +1404,9 @@ export component AppWindow inherits Window {
                         disconnect(id) => {
                             root.disconnect-server(id);
                         }
-                        save => {
-                            root.save-server();
-                        }
-                        test => {
-                            root.test-connection();
-                        }
+                        form-open <=> root.server-form-open;
                         reset => {
                             root.reset-form();
-                        }
-                        draft-changed => {
-                            root.draft-changed();
                         }
                     }
                 }
@@ -1366,13 +1430,11 @@ export component AppWindow inherits Window {
             }
 
             StatusBar {
-                status: root.connection-status;
-                server: root.status-server;
-                database: root.status-database;
                 // Row count and timing describe the Query result; other screens show their own.
                 rows: root.screen == "workspace" ? root.status-rows : "";
                 timing: root.screen == "workspace" || root.screen == "datagrid" ? root.status-timing : "";
                 txn: root.txn-state;
+                caret: root.screen == "workspace" && root.query-tabs.length > 0 ? root.caret-place : "";
                 version: "v" + root.version;
                 vertical-stretch: 0;
             }
@@ -2016,6 +2078,85 @@ export component AppWindow inherits Window {
         cancel => {
             root.prompt-cancel();
         }
+    }
+
+    if root.outline-open: OutlineDialog {
+        items: root.outline-items;
+        note: root.outline-note;
+        search(t) => { root.outline-search(t); }
+        pick(i) => { root.outline-pick(i); }
+        close => {
+            EditorFocus.wanted = true;
+            root.outline-open = false;
+        }
+    }
+
+    if root.values-open: ValuesDialog {
+        column: root.values-column;
+        items: root.values-items;
+        note: root.values-note;
+        ticked: root.values-ticked;
+        loading: root.values-loading;
+        search(t) => { root.values-search(t); }
+        toggle(i) => { root.values-toggle(i); }
+        all(on) => { root.values-all(on); }
+        apply => { root.values-apply(); }
+        close => { root.values-close(); }
+    }
+
+    if root.script-open: ScriptDialog {
+        name: root.script-name;
+        path: root.script-path;
+        size: root.script-size;
+        target: root.script-target;
+        prod: root.script-prod;
+        done: root.script-done;
+        total: root.script-total;
+        ok: root.script-ok;
+        failed: root.script-failed;
+        state: root.script-state;
+        elapsed: root.script-elapsed;
+        editable: root.script-editable;
+        errors: root.script-errors;
+        note: root.script-note;
+        begin => { root.script-start(); }
+        stop => { root.script-stop(); }
+        close => { root.script-close(); }
+        edit => { root.script-edit(); }
+    }
+
+    if root.server-form-open: ServerFormDialog {
+        pick-file(which) => { root.pick-form-file(which); }
+        copy(text) => { root.copy-text(text); }
+        editing: root.editing;
+        form-open <=> root.server-form-open;
+        test-state: root.test-state;
+        test-message: root.test-message;
+        form-error: root.form-error;
+        draft-name <=> root.draft-name;
+        draft-host <=> root.draft-host;
+        draft-port <=> root.draft-port;
+        draft-user <=> root.draft-user;
+        draft-password <=> root.draft-password;
+        draft-database <=> root.draft-database;
+        draft-env <=> root.draft-env;
+        draft-tls <=> root.draft-tls;
+        draft-ca-path <=> root.draft-ca-path;
+        draft-metrics <=> root.draft-metrics;
+        draft-folder <=> root.draft-folder;
+        draft-ssh-on <=> root.draft-ssh-on;
+        draft-ssh-host <=> root.draft-ssh-host;
+        draft-ssh-port <=> root.draft-ssh-port;
+        draft-ssh-user <=> root.draft-ssh-user;
+        draft-ssh-key <=> root.draft-ssh-key;
+        draft-ssh-password <=> root.draft-ssh-password;
+        draft-read-only <=> root.draft-read-only;
+        draft-init-sql <=> root.draft-init-sql;
+        draft-remember <=> root.draft-remember;
+        save => { root.save-server(); }
+        test => { root.test-connection(); }
+        reset => { root.reset-form(); }
+        draft-changed => { root.draft-changed(); }
     }
 
     if root.confirm-open: ConfirmDialog {

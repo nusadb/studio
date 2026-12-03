@@ -6,7 +6,6 @@ use slint::ComponentHandle;
 
 use super::{AppWindow, Controller, explain, on_ui};
 use crate::backend::{ObjectKind, StatementOutcome, format_elapsed, quote_ident};
-use crate::designer::valid_ident;
 use crate::tree::Node;
 
 pub(super) mod label {
@@ -38,13 +37,6 @@ pub(super) fn offered(node: &Node) -> Vec<&'static str> {
     }
 }
 
-/// A name `VACUUM` takes. NusaDB's VACUUM refuses quoted identifiers (`VACUUM "orders"` is
-/// 0A000), so the name goes unquoted, which is only the same name when it is a plain lower-case
-/// identifier.
-fn bare(name: &str) -> Option<&str> {
-    (valid_ident(name) && name == name.to_lowercase()).then_some(name)
-}
-
 /// The statement for `label` on `node`, or why there is none.
 pub(super) fn statement(node: &Node, label: &str) -> Result<String, String> {
     let quoted =
@@ -65,12 +57,8 @@ pub(super) fn statement(node: &Node, label: &str) -> Result<String, String> {
         (Node::Object { schema, name, .. }, label::REINDEX) => {
             Ok(format!("REINDEX TABLE {}", quoted(schema, name)))
         },
-        (Node::Object { schema, name, .. }, label::VACUUM) => match (bare(schema), bare(name)) {
-            (Some(s), Some(n)) => Ok(format!("VACUUM {s}.{n}")),
-            _ => Err(format!(
-                "NusaDB's VACUUM does not accept a quoted name, and {schema}.{name} needs quoting. \
-                 Run VACUUM (the whole database) instead."
-            )),
+        (Node::Object { schema, name, .. }, label::VACUUM) => {
+            Ok(format!("VACUUM {}", quoted(schema, name)))
         },
         _ => Err(format!("{label} does not apply here.")),
     }
@@ -172,19 +160,14 @@ mod tests {
     }
 
     #[test]
-    fn vacuum_names_a_table_without_quotes_or_explains_why_it_cannot() {
+    fn vacuum_quotes_the_table_like_the_other_maintenance_commands() {
         assert_eq!(
-            statement(&table("public", "orders"), label::VACUUM).unwrap(),
-            "VACUUM public.orders"
+            statement(&table("public", "Orders"), label::VACUUM).unwrap(),
+            "VACUUM \"public\".\"Orders\""
         );
         assert_eq!(
             statement(&table("public", "orders"), label::ANALYZE).unwrap(),
             "ANALYZE \"public\".\"orders\""
-        );
-        assert!(
-            statement(&table("public", "Orders"), label::VACUUM)
-                .unwrap_err()
-                .contains("quoted name")
         );
     }
 }

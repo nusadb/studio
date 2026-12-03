@@ -10,6 +10,7 @@ use crate::ui::PaletteItem;
 pub(super) enum Command {
     Screen(&'static str),
     Compare(&'static str),
+    RunScript,
     Settings(&'static str),
     NewTab,
     RunAll,
@@ -68,6 +69,12 @@ impl Controller {
                 "screen",
                 "network",
                 Command::Screen("diagram"),
+            ),
+            e(
+                "Run SQL file…",
+                "dump, migration",
+                "play",
+                Command::RunScript,
             ),
             e(
                 "Compare schemas",
@@ -203,6 +210,7 @@ impl Controller {
                 window.set_screen(screen.into());
                 window.invoke_screen_picked(screen.into());
             },
+            Command::RunScript => self.script_pick(window, None),
             Command::Compare(mode) => {
                 window.set_screen("compare".into());
                 window.invoke_screen_picked("compare".into());

@@ -80,18 +80,8 @@ impl Controller {
             return;
         };
         match &node {
-            Node::Server(server) => {
-                let draft = self
-                    .store
-                    .borrow()
-                    .get(*server)
-                    .map(ServerDraft::from_profile);
-                if let Some(draft) = draft {
-                    self.form_server.set(Some(*server));
-                    write_draft(window, &draft);
-                    clear_feedback(window);
-                }
-            },
+            // Picking a server only selects it: the connection form is filled by Edit, so a
+            // later "New server" never starts from that server's details (or its password).
             Node::Object { .. } => self.load_info(window, &node),
             Node::Part { .. } | Node::Item { .. } => {
                 self.load_info(window, &node.stands_for().unwrap_or_else(|| node.owner()));
@@ -229,6 +219,22 @@ impl Controller {
                         .is_some_and(|n| n.id() == key);
                     if reopen && let Some(node) = c.design_reopen.borrow_mut().take() {
                         c.design_edit(w, &node);
+                    }
+                    // A Data screen that waited for this key loads its first page now.
+                    if c.data_awaits_key.get()
+                        && c.data.borrow().as_ref().is_some_and(|d| {
+                            Node::Object {
+                                server: d.server,
+                                database: d.database.clone(),
+                                schema: d.schema.clone(),
+                                name: d.name.clone(),
+                                kind: d.kind,
+                            }
+                            .id()
+                                == key
+                        })
+                    {
+                        c.load_data(w);
                     }
                     // The Data screen's editability depends on the key this just described.
                     if c.data.borrow().is_some() {
@@ -527,6 +533,51 @@ impl Controller {
         self.select_node(window, &node.id());
     }
 
+    /// Generate SQL › SELECT / INSERT / UPDATE / DELETE: the statement over the table's
+    /// columns in a new editor tab, values as `:name` parameters.
+    fn generate_sql(&self, window: &AppWindow, node: &Node, label: &str) {
+        let Node::Object {
+            server,
+            database,
+            schema,
+            name,
+            ..
+        } = node
+        else {
+            return;
+        };
+        let info = match self.info.borrow().get(&node.id()) {
+            Some(Load::Ready(info)) => Some(info.clone()),
+            _ => None,
+        };
+        let Some(info) = info else {
+            self.load_info(window, node);
+            self.toast(
+                window,
+                "Reading the columns; choose it again in a moment.",
+                false,
+            );
+            return;
+        };
+        let table = format!("{}.{}", quote_ident(schema), quote_ident(name));
+        let key: Vec<String> = info
+            .constraints
+            .iter()
+            .find(|c| c.kind == "PRIMARY KEY")
+            .map(|c| c.columns.clone())
+            .unwrap_or_default();
+        let sql = match label {
+            action::GEN_INSERT => crate::generate::insert(&table, &info.columns),
+            action::GEN_UPDATE => crate::generate::update(&table, &info.columns, &key),
+            action::GEN_DELETE => crate::generate::delete(&table, &key),
+            _ => crate::generate::select(&table, &info.columns, &[]),
+        };
+        self.set_target(*server, database);
+        self.new_tab(window, Some(&format!("{label} {name}")), &sql);
+        window.set_screen("workspace".into());
+        self.publish(window);
+    }
+
     pub(super) fn refresh_tree(&self, window: &AppWindow) {
         self.catalog_requested.borrow_mut().clear();
         let fetches = self.tree.borrow_mut().refresh();
@@ -607,7 +658,12 @@ impl Controller {
                 self.toast(window, "Copied the column names", false);
                 return;
             },
-            action::REFRESH if matches!(node, Node::Part { .. } | Node::Item { .. }) => {
+            action::REFRESH
+                if matches!(
+                    node,
+                    Node::Part { .. } | Node::Item { .. } | Node::Object { .. }
+                ) =>
+            {
                 self.info.borrow_mut().remove(&owner.id());
                 self.tree
                     .borrow_mut()
@@ -634,7 +690,7 @@ impl Controller {
                         quote_ident(name),
                         col = quote_ident(item),
                     );
-                    self.new_tab(window, Some(item), &sql);
+                    self.new_tab(window, Some(&format!("{name}.{item}")), &sql);
                     window.set_screen("workspace".into());
                     self.publish(window);
                 }
@@ -647,7 +703,11 @@ impl Controller {
                 }
                 return;
             },
-            action::COPY_NAME | action::DROP if matches!(node, Node::Item { .. }) => {
+            // An entry's own actions act on the entry, not on its table; a role's act on the
+            // role, not on its database.
+            action::COPY_NAME | action::DROP | action::RENAME
+                if matches!(node, Node::Item { .. } | Node::Role { .. }) =>
+            {
                 self.object_action(window, &node, label);
                 return;
             },
@@ -666,14 +726,24 @@ impl Controller {
             action::DISCONNECT => self.disconnect_checked(window, node.server()),
             action::EDIT => {
                 self.edit_server(window, node.server());
-                window.set_screen("connections".into());
                 window.set_server_form_open(true);
             },
             action::NEW_QUERY => {
-                if let Some(database) = node.database() {
-                    self.set_target(node.server(), database);
-                }
+                // A fresh tab on this database, so the tab being
+                // worked in keeps its text and its database. A blank tab is reused.
+                let database = node.database().map(str::to_owned).or_else(|| {
+                    self.store
+                        .borrow()
+                        .get(node.server())
+                        .map(|p| p.params.database.clone())
+                });
                 window.set_screen("workspace".into());
+                if !self.sql.borrow().trim().is_empty() || self.tabs.borrow().is_empty() {
+                    self.new_tab(window, None, "");
+                }
+                if let Some(database) = database {
+                    self.set_target(node.server(), &database);
+                }
                 self.publish(window);
             },
             action::BROWSE => {
@@ -685,7 +755,7 @@ impl Controller {
                 self.open_object(window, &node, "data");
                 self.import_start(window);
             },
-            action::SHOW_DDL => self.open_object(window, &node, "ddl"),
+            action::SHOW_DDL | action::GEN_DDL => self.open_object(window, &node, "ddl"),
             action::OPEN_DEFINITION => self.open_object(window, &node, "definition"),
             action::REFRESH_MATVIEW => {
                 if let Node::Object {
@@ -697,10 +767,11 @@ impl Controller {
                 } = &node
                 {
                     self.set_target(*server, database);
-                    // REFRESH takes the bare name: NusaDB keeps materialized views in
-                    // `public` and refuses a qualifier here.
-                    let _ = schema;
-                    let statement = format!("REFRESH MATERIALIZED VIEW {}", quote_ident(name));
+                    let statement = format!(
+                        "REFRESH MATERIALIZED VIEW {}.{}",
+                        quote_ident(schema),
+                        quote_ident(name)
+                    );
                     let Some(target) = self.target_for(*server, database) else {
                         return;
                     };
@@ -748,6 +819,12 @@ impl Controller {
                     self.compare_from(window, node.server(), database);
                 }
             },
+            action::TRANSFER => {
+                if let Some(database) = node.database() {
+                    self.compare_from(window, node.server(), database);
+                }
+                self.compare_mode(window, "transfer");
+            },
             action::SECURITY => {
                 if let Some(database) = node.database() {
                     self.security_open_at(window, node.server(), database, None);
@@ -779,6 +856,27 @@ impl Controller {
                     _ => "public".to_owned(),
                 };
                 self.design_new(window, &schema);
+            },
+            action::GEN_SELECT | action::GEN_INSERT | action::GEN_UPDATE | action::GEN_DELETE => {
+                self.generate_sql(window, &node, label);
+            },
+            action::EXPORT_DATA => {
+                if let Node::Object {
+                    server,
+                    database,
+                    schema,
+                    name,
+                    ..
+                } = &node
+                    && let Some(target) = self.target_for(*server, database)
+                {
+                    let sql = format!(
+                        "SELECT * FROM {}.{}",
+                        quote_ident(schema),
+                        quote_ident(name)
+                    );
+                    self.export_sql(window, target, sql, &format!("{name}.csv"));
+                }
             },
             action::QUERY_TABLE => {
                 if let Node::Object {

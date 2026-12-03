@@ -248,3 +248,9 @@ export global Metrics {
     // The "NL" cut has no ligatures: in SQL, `>=` must read as two characters, not as ≥.
     out property <string> font-mono: "JetBrains Mono NL";
 }
+
+// Give the SQL editor the keyboard once the dialog that is closing has gone (Go to line).
+export global EditorFocus {
+    in-out property <bool> wanted;
+    in-out property <int> serial;
+}

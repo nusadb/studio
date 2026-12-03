@@ -1,4 +1,4 @@
-import { ProfileCard, CorrRow, VectorColumn, GridColumn, GridRow, ChartPoint, ChartBar, ChartLine, ChartNote, ChartKey, ChartSlice, ChartTick } from "models.slint";
+import { MonLine, MonServer, MonSession, MonSetting, ProfileCard, CorrRow, VectorColumn, GridColumn, GridRow, ChartPoint, ChartBar, ChartLine, ChartNote, ChartKey, ChartSlice, ChartTick } from "models.slint";
 
 // State of the Profile tab on the Data screen, set by the controller.
 export global ProfileStore {
@@ -15,6 +15,84 @@ export global ProfileStore {
     callback open-sql();
     callback copy-markdown();
     callback export-csv();
+}
+
+// The Monitor's activity chart, health, Studio's sessions, settings and raw metrics, set by
+// the controller.
+export global MonitorStore {
+    // Index into 1, 2, 5, 10, 30 seconds.
+    in-out property <int> interval: 1;
+    // Index into 1, 5, 15, 60 minutes.
+    in-out property <int> window: 1;
+    // 0 statements/s, 1 errors/s, 2 active connections, 3 new connections/s.
+    in-out property <int> metric;
+    // In a 1000 × 200 box.
+    in-out property <string> chart-path;
+    in-out property <string> chart-top;
+    in-out property <string> chart-mid;
+    in-out property <string> chart-stats;
+    // The server the single line belongs to.
+    in-out property <string> chart-server;
+    // Every server the overview shows, one line each; off draws the watched one alone.
+    in-out property <bool> compare: true;
+    in-out property <[MonLine]> lines;
+    // Whether any line has two readings yet.
+    in-out property <bool> chart-drawn;
+    callback pick-compare(bool);
+    // "ok" | "warn" | "bad"
+    in-out property <string> health: "ok";
+    in-out property <[string]> issues;
+    in-out property <[MonSession]> sessions;
+    in-out property <[MonSetting]> settings;
+    in-out property <string> settings-note;
+    in-out property <string> raw;
+    in-out property <bool> show-raw;
+    // Every saved server, read at the same interval.
+    in-out property <[MonServer]> servers;
+    // For the header's server list: the names, and which one is watched.
+    in-out property <[string]> server-names;
+    in-out property <[int]> server-ids;
+    // The overview's filter: text over name, host and folder; "" | "prod" | "staging" | "dev";
+    // only the servers that need attention.
+    in-out property <string> filter-text;
+    in-out property <string> filter-env;
+    in-out property <bool> filter-problems;
+    // "3 of 12 shown · 1 needs attention"
+    in-out property <string> fleet-summary;
+    callback filter-changed();
+    in-out property <int> server-index: -1;
+    callback pick-server(int);
+    callback pick-interval(int);
+    callback pick-window(int);
+    callback pick-metric(int);
+    callback cancel-session(int);
+    callback refresh-settings();
+    callback copy-raw();
+}
+
+// State of the Search tab on the Data screen (full-text search over the text columns), set by
+// the controller.
+export global SearchStore {
+    in-out property <[string]> columns;
+    in-out property <[bool]> chosen;
+    // 0 simple, 1 english, 2 indonesian.
+    in-out property <int> config;
+    // 0 every word, 1 exact phrase, 2 operators.
+    in-out property <int> mode;
+    in-out property <string> query;
+    in-out property <string> filter;
+    in-out property <string> limit: "50";
+    in-out property <bool> busy;
+    in-out property <string> error;
+    in-out property <string> summary;
+    in-out property <bool> has-sql;
+    in-out property <[GridColumn]> result-columns;
+    in-out property <length> result-width;
+    in-out property <[GridRow]> result-rows;
+    callback toggle(int);
+    callback search();
+    callback open-sql();
+    callback copy-cells(int, int, int, int, bool);
 }
 
 // State of the Vectors tab on the Data screen, set by the controller.

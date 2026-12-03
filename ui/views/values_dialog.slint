@@ -1,0 +1,186 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme, Metrics } from "../theme.slint";
+import { ValueChoice } from "../models.slint";
+import { AppButton } from "../components/app_button.slint";
+import { Checkbox } from "../components/checkbox.slint";
+import { TextField } from "../components/text_field.slint";
+
+// "Filter by values…": a column's distinct values with their counts; ticked ones filter.
+export component ValuesDialog inherits Rectangle {
+    in property <string> column;
+    in property <[ValueChoice]> items;
+    in property <string> note;
+    in property <int> ticked;
+    in property <bool> loading;
+    callback search(string);
+    callback toggle(int);
+    callback all(bool);
+    callback apply();
+    callback close();
+
+    background: #00000066;
+
+    TouchArea {
+        clicked => { root.close(); }
+    }
+
+    // Escape from anywhere in the dialog (the search box passes it up) closes it.
+    keys := FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                root.close();
+                return accept;
+            }
+            return reject;
+        }
+
+        Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2.4;
+            width: 420px;
+            height: min(520px, root.height - 48px);
+            border-radius: Metrics.radius-lg;
+            border-width: 1px;
+            border-color: Theme.border;
+            background: Theme.popover;
+            drop-shadow-blur: 24px;
+            drop-shadow-color: #00000055;
+            clip: true;
+
+            TouchArea { }
+
+            VerticalLayout {
+                padding: Metrics.s4;
+                spacing: Metrics.s3;
+
+                VerticalLayout {
+                    spacing: 2px;
+
+                    Text {
+                        text: "Filter by values";
+                        color: Theme.foreground;
+                        font-size: Metrics.text-lg;
+                        font-weight: 600;
+                    }
+
+                    Text {
+                        text: root.column;
+                        color: Theme.muted-fg;
+                        font-size: Metrics.text-sm;
+                        font-family: Metrics.font-mono;
+                    }
+                }
+
+                TextField {
+                    // Typing filters straight away.
+                    init => { self.focus-input(); }
+                    placeholder: "Search values";
+                    edited => { root.search(self.text); }
+                }
+
+                HorizontalLayout {
+                    spacing: Metrics.s2;
+
+                    Text {
+                        text: root.loading ? "Reading…" : root.note;
+                        color: Theme.muted-fg;
+                        font-size: Metrics.text-xs;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+
+                    AppButton {
+                        label: "All";
+                        variant: "ghost";
+                        size: "sm";
+                        clicked => { root.all(true); }
+                    }
+
+                    AppButton {
+                        label: "None";
+                        variant: "ghost";
+                        size: "sm";
+                        clicked => { root.all(false); }
+                    }
+                }
+
+                Rectangle {
+                    vertical-stretch: 1;
+                    border-radius: Metrics.radius;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    clip: true;
+
+                    list := ScrollView {
+                        viewport-height: root.items.length * 28px;
+
+                        for item[i] in root.items: Rectangle {
+                            x: 0;
+                            y: i * 28px;
+                            width: list.visible-width;
+                            height: 28px;
+                            background: row-touch.has-hover ? Theme.muted : Colors.transparent;
+
+                            row-touch := TouchArea {
+                                clicked => { root.toggle(i); }
+                            }
+
+                            HorizontalLayout {
+                                padding-left: Metrics.s2;
+                                padding-right: Metrics.s3;
+                                spacing: Metrics.s2;
+
+                                VerticalLayout {
+                                    alignment: center;
+
+                                    Checkbox {
+                                        checked: item.on;
+                                        toggled => { root.toggle(i); }
+                                    }
+                                }
+
+                                Text {
+                                    text: item.text;
+                                    color: item.null ? Theme.gutter-fg : Theme.foreground;
+                                    font-italic: item.null;
+                                    font-size: Metrics.text-sm;
+                                    font-family: Metrics.font-mono;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                    horizontal-stretch: 1;
+                                }
+
+                                Text {
+                                    text: item.count;
+                                    color: Theme.muted-fg;
+                                    font-size: Metrics.text-xs;
+                                    font-family: Metrics.font-mono;
+                                    vertical-alignment: center;
+                                    horizontal-alignment: right;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: Metrics.s2;
+                    alignment: end;
+
+                    AppButton {
+                        label: "Cancel";
+                        variant: "ghost";
+                        clicked => { root.close(); }
+                    }
+
+                    AppButton {
+                        label: root.ticked > 0 ? "Filter " + root.ticked : "Filter";
+                        icon: "filter";
+                        enabled: root.ticked > 0;
+                        clicked => { root.apply(); }
+                    }
+                }
+            }
+        }
+    }
+}

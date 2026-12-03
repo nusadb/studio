@@ -166,6 +166,19 @@ impl Controller {
 
     /// Put the editor's caret at byte `at`, selecting up to `end` when given.
     pub(super) fn move_caret(&self, window: &AppWindow, at: usize, end: Option<usize>) {
+        self.move_caret_with(window, at, end, false);
+    }
+
+    /// As `move_caret`; with `focus`, a selection also takes the keyboard (an edit command
+    /// rather than a find match, which leaves it in the find box).
+    pub(super) fn move_caret_with(
+        &self,
+        window: &AppWindow,
+        at: usize,
+        end: Option<usize>,
+        focus: bool,
+    ) {
+        window.set_caret_focus(focus);
         self.caret.set(at);
         window.set_select_end(end.map_or(-1, |e| i32::try_from(e).unwrap_or(-1)));
         window.set_caret_target(i32::try_from(at).unwrap_or(0));
@@ -196,6 +209,7 @@ impl Controller {
         window.set_reveal_line(i32::try_from(line).unwrap_or(0));
         window.set_reveal_col(i32::try_from(col).unwrap_or(0));
         window.set_reveal_serial(window.get_reveal_serial().wrapping_add(1));
+        window.set_caret_place(format!("Ln {}, Col {}", line + 1, col + 1).into());
     }
 
     pub(super) fn current_target(&self) -> Option<Target> {
@@ -215,6 +229,9 @@ impl Controller {
         if self.running.get() || statements.is_empty() {
             return;
         }
+        crate::progress::start(statements.len());
+        window.set_run_done(0);
+        window.set_run_total(i32::try_from(statements.len()).unwrap_or(i32::MAX));
         // A new result would replace the one with staged edits.
         if kind == RunKind::Script && self.result_has_unsaved(window) {
             return;
@@ -664,6 +681,9 @@ impl Controller {
             | Pending::Quit
             | Pending::Disconnect(_)
             | Pending::RemoveServer(_) => String::new(),
+            Pending::RunScript(server, database) => {
+                on(*server, database, "This cannot be undone once committed.")
+            },
             Pending::Destroy(node, _) => on(
                 node.server(),
                 node.database().unwrap_or_default(),
@@ -710,6 +730,8 @@ impl Controller {
             Pending::CloseTab(id) => self.close_tab(window, id),
             Pending::DropVectorIndex(sql) => self.vectors_drop_confirmed(window, &sql),
             Pending::RemoveServer(id) => self.remove(window, id),
+            Pending::RunScript(..) => self.script_confirm(window),
+            Pending::Transfer => self.transfer_confirmed(window),
         }
     }
 
@@ -829,7 +851,7 @@ impl Controller {
     /// The result tabs under the editor; none when the run returned one result set or none.
     pub(super) fn publish_parts(&self, window: &AppWindow) {
         let parts = self.parts.borrow();
-        let rows: Vec<ResultPart> = if parts.len() < 2 {
+        let rows: Vec<ResultPart> = if parts.len() < 2 && !parts.iter().any(|p| p.pinned) {
             Vec::new()
         } else {
             parts
@@ -839,11 +861,35 @@ impl Controller {
                     label: part_label(i, &p.sql, &parts).into(),
                     sql: first_line(&p.sql).into(),
                     rows: rows_label(p.result.rows.len()).into(),
+                    pinned: p.pinned,
                 })
                 .collect()
         };
         window.set_result_parts(ModelRc::new(VecModel::from(rows)));
         window.set_result_part(i32::try_from(self.part.get()).unwrap_or(0));
+    }
+
+    /// Pin or unpin the result tab on show.
+    pub(super) fn toggle_pin_part(&self, window: &AppWindow) {
+        let index = self.part.get();
+        let pinned = {
+            let mut parts = self.parts.borrow_mut();
+            let Some(part) = parts.get_mut(index) else {
+                return;
+            };
+            part.pinned = !part.pinned;
+            part.pinned
+        };
+        self.publish_parts(window);
+        self.toast(
+            window,
+            if pinned {
+                "Pinned: the next run opens its results beside this tab"
+            } else {
+                "Unpinned: the next run replaces this tab"
+            },
+            false,
+        );
     }
 
     /// A result tab picked: refused while the showing one has unsaved edits.
@@ -898,7 +944,15 @@ impl Controller {
                 self.move_caret(window, start, (end > start).then_some(end));
             }
         }
-        window.set_messages(ModelRc::new(VecModel::from(messages(&report))));
+        // Commit and Rollback add their line under the run they close, rather than replacing
+        // the messages of the result still shown above.
+        let mut lines = if kind == RunKind::Txn {
+            window.get_messages().iter().collect()
+        } else {
+            Vec::new()
+        };
+        lines.extend(messages(&report));
+        window.set_messages(ModelRc::new(VecModel::from(lines)));
         window.set_status_timing(format_elapsed(report.elapsed()).into());
 
         match kind {
@@ -912,12 +966,23 @@ impl Controller {
                                 sql: s.sql.clone(),
                                 result: result.clone(),
                                 elapsed: s.elapsed,
+                                pinned: false,
                             })
                         },
                         _ => None,
                     })
                     .collect();
                 let shown = !parts.is_empty();
+                // Pinned result tabs stay, ahead of the new ones.
+                let mut kept: Vec<Part> = self
+                    .parts
+                    .borrow()
+                    .iter()
+                    .filter(|p| p.pinned)
+                    .cloned()
+                    .collect();
+                kept.extend(parts);
+                let parts = kept;
                 // The last result set shows first, as before; the others are a click away.
                 let last = parts.len().saturating_sub(1);
                 self.parts.replace(parts);
@@ -1113,6 +1178,89 @@ fn error_spot(editor: &str, statement: &str, message: &str) -> Option<(usize, us
         }
     }
     Some((start, end))
+}
+
+impl Controller {
+    /// The query tab's right-click menu: close this, the others, the
+    /// ones to the right or all; rename; duplicate. A tab with unsaved work is never closed
+    /// by a bulk close: it stays open and the toast says so.
+    pub(super) fn tab_command(&self, window: &AppWindow, command: &str, id: u32) {
+        let ids: Vec<u32> = self.tabs.borrow().iter().map(|t| t.id).collect();
+        let Some(at) = ids.iter().position(|t| *t == id) else {
+            return;
+        };
+        let closing: Vec<u32> = match command {
+            "close" => {
+                self.close_tab_checked(window, id);
+                return;
+            },
+            "close-others" => ids.iter().copied().filter(|t| *t != id).collect(),
+            "close-right" => ids[at + 1..].to_vec(),
+            "close-all" => ids.clone(),
+            "rename" => {
+                let title = self.tabs.borrow()[at].title.clone();
+                self.prompt_open(
+                    window,
+                    super::object_view::Prompt::RenameTab(id),
+                    "Rename tab",
+                    "Only the tab's name changes; a file it was opened from keeps its name.",
+                    &title,
+                    "",
+                    "Rename",
+                );
+                return;
+            },
+            "duplicate" => {
+                let (title, sql, target) = {
+                    let tabs = self.tabs.borrow();
+                    let tab = &tabs[at];
+                    let sql = if id == self.active_tab.get() {
+                        self.sql.borrow().clone()
+                    } else {
+                        tab.sql.clone()
+                    };
+                    (format!("{} copy", tab.title), sql, tab.target.clone())
+                };
+                self.new_tab(window, Some(&title), &sql);
+                if let Some((server, database)) = target {
+                    self.set_target(server, &database);
+                }
+                self.publish(window);
+                return;
+            },
+            _ => return,
+        };
+        let mut kept = 0;
+        for tab in closing {
+            if self.tab_dirty(tab) || self.tab_result_edits(tab) > 0 {
+                kept += 1;
+            } else {
+                self.close_tab(window, tab);
+            }
+        }
+        if kept > 0 {
+            self.toast(
+                window,
+                &format!(
+                    "{kept} tab{} with unsaved changes stayed open.",
+                    if kept == 1 { "" } else { "s" }
+                ),
+                false,
+            );
+        }
+    }
+
+    /// The tab's new name, from the rename dialog.
+    pub(super) fn tab_rename(&self, window: &AppWindow, id: u32, title: &str) {
+        let title = title.trim();
+        if title.is_empty() {
+            return;
+        }
+        if let Some(tab) = self.tabs.borrow_mut().iter_mut().find(|t| t.id == id) {
+            title.clone_into(&mut tab.title);
+        }
+        self.publish_tabs(window);
+    }
 }
 
 #[cfg(test)]

@@ -16,6 +16,8 @@ pub(super) struct ResultRows {
     vectors: Vec<bool>,
     /// Cells that differ from the fetched value (staged edits).
     overlay: RefCell<HashMap<(usize, usize), GridCell>>,
+    /// Staged new rows, drawn after the fetched ones.
+    extra: RefCell<Vec<Vec<GridCell>>>,
     notify: ModelNotify,
 }
 
@@ -26,12 +28,13 @@ impl ResultRows {
             shown,
             vectors,
             overlay: RefCell::new(HashMap::new()),
+            extra: RefCell::new(Vec::new()),
             notify: ModelNotify::default(),
         }
     }
 
     /// The cell as fetched: one line, vectors cut short.
-    fn fetched(&self, r: usize, c: usize) -> GridCell {
+    pub(super) fn fetched(&self, r: usize, c: usize) -> GridCell {
         let value = self
             .shown
             .rows
@@ -53,6 +56,21 @@ impl ResultRows {
             long: value.as_deref().is_some_and(|v| {
                 v.contains(['\n', '\r']) || (vector && crate::vector::compact(v) != v)
             }),
+        }
+    }
+
+    /// Replace the staged new rows. A change in their number redraws the grid.
+    pub(super) fn set_extra(&self, next: Vec<Vec<GridCell>>) {
+        let before = self.extra.borrow().len();
+        let changed = *self.extra.borrow() != next;
+        let after = next.len();
+        self.extra.replace(next);
+        if before != after {
+            self.notify.reset();
+        } else if changed {
+            for r in 0..after {
+                self.notify.row_changed(self.shown.rows.len() + r);
+            }
         }
     }
 
@@ -79,10 +97,17 @@ impl Model for ResultRows {
     type Data = GridRow;
 
     fn row_count(&self) -> usize {
-        self.shown.rows.len()
+        self.shown.rows.len() + self.extra.borrow().len()
     }
 
     fn row_data(&self, r: usize) -> Option<GridRow> {
+        if r >= self.shown.rows.len() {
+            let extra = self.extra.borrow();
+            let cells = extra.get(r - self.shown.rows.len())?.clone();
+            return Some(GridRow {
+                cells: ModelRc::new(VecModel::from(cells)),
+            });
+        }
         let row = self.shown.rows.get(r)?;
         let overlay = self.overlay.borrow();
         let cells: Vec<GridCell> = (0..row.len().max(self.shown.columns.len()))

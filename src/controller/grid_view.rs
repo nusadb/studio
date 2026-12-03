@@ -89,16 +89,19 @@ impl Controller {
         column.width = width;
         let name = column.name.to_string();
         columns.set_row_data(c, column);
-        let mut offset = 0.0;
-        for i in 0..columns.row_count() {
-            if let Some(mut col) = columns.row_data(i) {
-                if (col.offset - offset).abs() > 0.1 {
-                    col.offset = offset;
-                    offset += col.width;
-                    columns.set_row_data(i, col);
-                } else {
-                    offset += col.width;
-                }
+        // Lay out again in screen order.
+        let mut all: Vec<GridColumn> = (0..columns.row_count())
+            .filter_map(|i| columns.row_data(i))
+            .collect();
+        let mut order: Vec<usize> = (0..all.len()).collect();
+        order.sort_by_key(|i| all[*i].pos);
+        let offset = lay_out(&mut all, &order);
+        for (i, col) in all.into_iter().enumerate() {
+            if columns
+                .row_data(i)
+                .is_some_and(|old| (old.offset - col.offset).abs() > 0.1)
+            {
+                columns.set_row_data(i, col);
             }
         }
         match which {
@@ -150,10 +153,18 @@ impl Controller {
             .borrow()
             .as_ref()
             .and_then(|e| e.edits.updates.get(&(row, column)).cloned());
-        let value = match &staged {
-            Some(edits::Value::Text(t)) => Some(t.clone()),
-            Some(_) => None,
-            None => shown.rows.get(row)?.get(column)?.clone(),
+        let inserted = row.checked_sub(shown.rows.len()).and_then(|i| {
+            self.result_edit
+                .borrow()
+                .as_ref()
+                .and_then(|e| e.edits.inserts.get(i).and_then(|r| r.get(column).cloned()))
+        });
+        let value = match (&staged, &inserted) {
+            (Some(edits::Value::Text(t)), _) | (None, Some(edits::Value::Text(t))) => {
+                Some(t.clone())
+            },
+            (Some(_), _) | (None, Some(_)) => None,
+            (None, None) => shown.rows.get(row)?.get(column)?.clone(),
         };
         Some((name, kind, value, staged.is_some()))
     }
@@ -229,6 +240,9 @@ impl Controller {
             None => "public".to_owned(),
         };
         let (server, database) = self.target.borrow().clone().ok_or_else(String::new)?;
+        if self.server_read_only(server) {
+            return Err("Read-only connection".to_owned());
+        }
         let node = Node::Object {
             server,
             database: database.clone(),
@@ -316,7 +330,27 @@ impl Controller {
             return;
         };
         let mut overlay = HashMap::new();
+        let mut extra = Vec::new();
         if let Some(edit) = edit.as_ref() {
+            for new in &edit.edits.inserts {
+                extra.push(
+                    new.iter()
+                        .map(|v| {
+                            let (text, null, state) = match v {
+                                edits::Value::Text(t) => (t.clone(), false, "new"),
+                                edits::Value::Null => (String::new(), true, "new"),
+                                edits::Value::Default => (String::new(), true, "default"),
+                            };
+                            GridCell {
+                                text: text.replace(['\n', '\r'], " ").into(),
+                                null,
+                                state: state.into(),
+                                long: text.contains('\n'),
+                            }
+                        })
+                        .collect(),
+                );
+            }
             for (&(r, c), value) in &edit.edits.updates {
                 let (raw, null) = match value {
                     edits::Value::Text(t) => (t.clone(), false),
@@ -333,7 +367,21 @@ impl Controller {
                 );
             }
         }
+        // Rows marked for deletion keep their values (edited ones included), struck through.
+        if let Some(edit) = edit.as_ref() {
+            for &r in &edit.edits.deletes {
+                for c in 0..edit.columns.len() {
+                    let mut cell = overlay
+                        .get(&(r, c))
+                        .cloned()
+                        .unwrap_or_else(|| model.fetched(r, c));
+                    cell.state = "deleted".into();
+                    overlay.insert((r, c), cell);
+                }
+            }
+        }
         model.set_overlay(overlay);
+        model.set_extra(extra);
     }
 
     /// Stage `value` for a cell of the result.
@@ -556,6 +604,23 @@ impl Controller {
                         && let Some(fresh) = report.last_result()
                     {
                         let fresh: ResultSet = fresh.clone();
+                        // The row count and the result tab follow what the table holds now.
+                        let n = fresh.rows.len();
+                        let label = crate::backend::rows_label(n);
+                        w.set_status_rows(label.as_str().into());
+                        w.set_status_timing(
+                            crate::backend::format_elapsed(report.elapsed()).into(),
+                        );
+                        w.set_result_summary(
+                            format!(
+                                "{label} · {}",
+                                crate::backend::format_elapsed(report.elapsed())
+                            )
+                            .into(),
+                        );
+                        if let Some(part) = c.parts.borrow_mut().get_mut(c.part.get()) {
+                            part.result = fresh.clone();
+                        }
                         c.query_result.replace(Some(fresh));
                         c.render_query_grid(w);
                     }
@@ -584,42 +649,177 @@ pub(super) struct History {
 const HISTORY_DEPTH: usize = 200;
 
 impl Controller {
+    /// The server is marked read-only in its connection settings.
+    pub(super) fn server_read_only(&self, server: u32) -> bool {
+        self.store
+            .borrow()
+            .get(server)
+            .is_some_and(|p| p.params.read_only)
+    }
+
+    // ── Find in results ─────────────────────────────────────────────────────
+
+    /// Ctrl+F in a grid: select the next (or previous) cell whose text holds `needle`, case
+    /// ignored, over every row and visible column; "here" lets the current cell count.
+    pub(super) fn grid_find(&self, window: &AppWindow, which: Which, needle: &str, mode: &str) {
+        let (columns, rows) = Self::grid_models(window, which);
+        let visible: Vec<usize> = (0..columns.row_count())
+            .filter(|c| columns.row_data(*c).is_some_and(|col| col.width > 0.0))
+            .collect();
+        let needle = needle.to_lowercase();
+        let mut hits: Vec<(usize, usize)> = Vec::new();
+        for r in 0..rows.row_count() {
+            let Some(row) = rows.row_data(r) else {
+                continue;
+            };
+            for &c in &visible {
+                if row
+                    .cells
+                    .row_data(c)
+                    .is_some_and(|cell| !cell.null && cell.text.to_lowercase().contains(&needle))
+                {
+                    hits.push((r, c));
+                }
+            }
+        }
+        let (row, col) = match which {
+            Which::Query => (
+                window.get_grid_selected_row(),
+                window.get_grid_selected_col(),
+            ),
+            Which::Data => (
+                window.get_data_selected_row(),
+                window.get_data_selected_col(),
+            ),
+        };
+        let here = (usize::try_from(row).ok(), usize::try_from(col).ok());
+        let order = |h: &(usize, usize)| -> (usize, usize) {
+            // Columns in screen order: their offsets, not their indexes.
+            let x = columns.row_data(h.1).map_or(0, |c| c.offset as usize);
+            (h.0, x)
+        };
+        let status = if hits.is_empty() {
+            "No match".to_owned()
+        } else {
+            let cur = match here {
+                (Some(r), Some(c)) => Some(order(&(r, c))),
+                _ => None,
+            };
+            hits.sort_by_key(order);
+            let index = match (cur, mode) {
+                (None, "prev") => hits.len() - 1,
+                (None, _) => 0,
+                (Some(cur), "here") => hits.iter().position(|h| order(h) >= cur).unwrap_or(0),
+                (Some(cur), "prev") => hits
+                    .iter()
+                    .rposition(|h| order(h) < cur)
+                    .unwrap_or(hits.len() - 1),
+                (Some(cur), _) => hits.iter().position(|h| order(h) > cur).unwrap_or(0),
+            };
+            let (r, c) = hits[index];
+            let (r, c) = (i32::try_from(r).unwrap_or(0), i32::try_from(c).unwrap_or(0));
+            match which {
+                Which::Query => {
+                    window.set_grid_selected_row(r);
+                    window.set_grid_selected_col(c);
+                    window.set_grid_anchor_row(-1);
+                    window.set_grid_anchor_col(-1);
+                    window
+                        .set_grid_reveal_request(window.get_grid_reveal_request().wrapping_add(1));
+                },
+                Which::Data => {
+                    window.set_data_selected_row(r);
+                    window.set_data_selected_col(c);
+                    window.set_data_anchor_row(-1);
+                    window.set_data_anchor_col(-1);
+                    window
+                        .set_data_reveal_request(window.get_data_reveal_request().wrapping_add(1));
+                },
+            }
+            format!("{} of {}", index + 1, hits.len())
+        };
+        match which {
+            Which::Query => window.set_grid_find_status(status.into()),
+            Which::Data => window.set_data_find_status(status.into()),
+        }
+    }
+
     // ── Hidden columns ──────────────────────────────────────────────────────
 
-    /// Give hidden columns no width and lay the rest out again; returns the total width.
+    /// Give hidden columns no width, put the columns in the order the user dragged them to,
+    /// and lay them out again; returns the total width.
     pub(super) fn hide_columns(
         &self,
         window: &AppWindow,
         which: Which,
         columns: &mut [GridColumn],
     ) -> f32 {
+        let scope = self.width_scope(which);
         let hidden = self
             .col_hidden
             .borrow()
-            .get(&self.width_scope(which))
+            .get(&scope)
             .cloned()
             .unwrap_or_default();
-        let mut offset = 0.0;
+        let saved = self
+            .col_order
+            .borrow()
+            .get(&scope)
+            .cloned()
+            .unwrap_or_default();
+        let order = display_order(columns, &saved);
         let mut any = false;
         for column in columns.iter_mut() {
             if hidden.contains(column.name.as_str()) {
                 column.width = 0.0;
                 any = true;
             }
-            column.offset = offset;
-            offset += column.width;
         }
+        let offset = lay_out(columns, &order);
+        let order: Vec<i32> = order
+            .iter()
+            .map(|i| i32::try_from(*i).unwrap_or(0))
+            .collect();
+        let order = ModelRc::new(slint::VecModel::from(order));
         match which {
-            Which::Query => window.set_grid_has_hidden(any),
-            Which::Data => window.set_data_has_hidden(any),
+            Which::Query => {
+                window.set_grid_has_hidden(any);
+                window.set_grid_column_order(order);
+            },
+            Which::Data => {
+                window.set_data_has_hidden(any);
+                window.set_data_column_order(order);
+            },
         }
         offset
     }
 
-    /// The column under `x` (content coordinates, gutter excluded), skipping hidden ones.
+    /// A header was dragged: column `from` now sits at screen position `to`.
+    pub(super) fn column_moved(&self, window: &AppWindow, which: Which, from: usize, to: usize) {
+        let (columns, _) = Self::grid_models(window, which);
+        let cols: Vec<GridColumn> = (0..columns.row_count())
+            .filter_map(|i| columns.row_data(i))
+            .collect();
+        let Some(moved) = cols.get(from).map(|c| c.name.to_string()) else {
+            return;
+        };
+        let mut names: Vec<(i32, String)> =
+            cols.iter().map(|c| (c.pos, c.name.to_string())).collect();
+        names.sort_by_key(|(p, _)| *p);
+        let mut names: Vec<String> = names.into_iter().map(|(_, n)| n).collect();
+        names.retain(|n| *n != moved);
+        names.insert(to.min(names.len()), moved);
+        self.col_order
+            .borrow_mut()
+            .insert(self.width_scope(which), names);
+        self.rerender(window, which);
+    }
+
+    /// The column under `x` (content coordinates, gutter excluded), skipping hidden ones; past
+    /// the right edge, the last column on screen.
     pub(super) fn col_at(window: &AppWindow, which: Which, x: f32) -> i32 {
         let (columns, _) = Self::grid_models(window, which);
-        let mut last = 0;
+        let mut last = (f32::MIN, 0);
         for i in 0..columns.row_count() {
             let Some(c) = columns.row_data(i) else {
                 continue;
@@ -627,22 +827,40 @@ impl Controller {
             if c.width <= 0.0 {
                 continue;
             }
-            last = i;
-            if x < c.offset + c.width {
+            if x >= c.offset && x < c.offset + c.width {
                 return i32::try_from(i).unwrap_or(0);
             }
+            if c.offset > last.0 {
+                last = (c.offset, i);
+            }
         }
-        i32::try_from(last).unwrap_or(0)
+        if x < 0.0 {
+            // Left of everything: the first column on screen.
+            if let Some(first) = (0..columns.row_count())
+                .filter_map(|i| columns.row_data(i).map(|c| (i, c)))
+                .filter(|(_, c)| c.width > 0.0)
+                .min_by(|a, b| a.1.offset.total_cmp(&b.1.offset))
+            {
+                return i32::try_from(first.0).unwrap_or(0);
+            }
+        }
+        i32::try_from(last.1).unwrap_or(0)
     }
 
     // ── Block actions ───────────────────────────────────────────────────────
 
-    /// The visible columns from `c1` to `c2`.
+    /// The visible columns on screen from column `c1` to column `c2`, left to right.
     fn block_columns(window: &AppWindow, which: Which, c1: usize, c2: usize) -> Vec<usize> {
         let (columns, _) = Self::grid_models(window, which);
-        (c1..=c2)
-            .filter(|c| columns.row_data(*c).is_some_and(|col| col.width > 0.0))
-            .collect()
+        let pos = |c: usize| columns.row_data(c).map_or(0, |col| col.pos);
+        let (lo, hi) = (pos(c1).min(pos(c2)), pos(c1).max(pos(c2)));
+        let mut picked: Vec<(i32, usize)> = (0..columns.row_count())
+            .filter_map(|c| columns.row_data(c).map(|col| (c, col)))
+            .filter(|(_, col)| col.width > 0.0 && col.pos >= lo && col.pos <= hi)
+            .map(|(c, col)| (col.pos, c))
+            .collect();
+        picked.sort_unstable();
+        picked.into_iter().map(|(_, c)| c).collect()
     }
 
     /// Names, types and values (staged edits included) of a block.
@@ -681,6 +899,83 @@ impl Controller {
     }
 
     /// A shortcut or menu action of a grid on the block r1,c1 – r2,c2.
+    /// Grouping: the rows of the grid's source counted per value of `columns`, in a
+    /// new tab (the table with its WHERE filter for the Data grid, the query for a result).
+    fn group_by(&self, window: &AppWindow, which: Which, columns: &[usize]) {
+        let (names, source, place) = match which {
+            Which::Data => {
+                let names: Vec<String> = self
+                    .data_result
+                    .borrow()
+                    .as_ref()
+                    .map(|r| {
+                        columns
+                            .iter()
+                            .filter_map(|c| r.columns.get(*c).cloned())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let data = self.data.borrow();
+                let Some(d) = data.as_ref() else {
+                    return;
+                };
+                let mut source = format!(
+                    "SELECT * FROM {}.{}",
+                    quote_ident(&d.schema),
+                    quote_ident(&d.name)
+                );
+                if !d.filter.trim().is_empty() {
+                    source.push_str(&format!(" WHERE {}", d.filter.trim()));
+                }
+                (names, source, Some((d.server, d.database.clone())))
+            },
+            Which::Query => {
+                let names: Vec<String> = self
+                    .query_result
+                    .borrow()
+                    .as_ref()
+                    .map(|r| {
+                        columns
+                            .iter()
+                            .filter_map(|c| r.columns.get(*c).cloned())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let Some(sql) = self.query_sql.borrow().clone() else {
+                    return;
+                };
+                (names, sql.trim().trim_end_matches(';').to_owned(), None)
+            },
+        };
+        if names.is_empty() {
+            return;
+        }
+        let list = names
+            .iter()
+            .map(|n| quote_ident(n))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let count = if names.iter().any(|n| n == "count") {
+            "row_count"
+        } else {
+            "count"
+        };
+        let sql = format!(
+            "SELECT {list}, count(*) AS {count}\nFROM ({source}) AS grouped\nGROUP BY {list}\nORDER BY {count} DESC, {list};"
+        );
+        let title = format!("Grouped by {}", names.join(", "));
+        if self.result_has_unsaved(window) && which == Which::Query {
+            return;
+        }
+        window.set_screen("workspace".into());
+        self.new_tab(window, Some(&title), &sql);
+        if let Some((server, database)) = place {
+            self.set_target(server, &database);
+        }
+        self.publish(window);
+        self.run_statements(window, vec![sql.trim_end_matches(';').to_owned()]);
+    }
+
     pub(super) fn grid_action(
         &self,
         window: &AppWindow,
@@ -696,9 +991,25 @@ impl Controller {
                     .remove(&self.width_scope(which));
                 return self.rerender(window, which);
             },
+            "reset-order" => {
+                self.col_order.borrow_mut().remove(&self.width_scope(which));
+                return self.rerender(window, which);
+            },
             _ => {},
         }
         let [r1, c1, r2, c2] = block.map(|v| usize::try_from(v).ok());
+        if let Some(c) = c1
+            && name == "values"
+            && which == Which::Data
+        {
+            return self.values_open(window, c);
+        }
+        if let (Some(a), Some(b)) = (c1, c2)
+            && name == "group"
+        {
+            let cols = Self::block_columns(window, which, a, b);
+            return self.group_by(window, which, &cols);
+        }
         if let Some(c) = c1
             && matches!(name, "sort-asc" | "sort-desc" | "copy-name")
         {
@@ -802,6 +1113,54 @@ impl Controller {
                     ),
                     false,
                 );
+            },
+            // Add row / Delete row, from the grid's menu in either grid.
+            "add-row" => match which {
+                Which::Data => self.data_add_row(window),
+                Which::Query => {
+                    let width = self
+                        .result_edit
+                        .borrow()
+                        .as_ref()
+                        .map_or(0, |e| e.columns.len());
+                    self.stage(window, which, |edits, _| edits.add_row(width));
+                    let row = self
+                        .query_result
+                        .borrow()
+                        .as_ref()
+                        .map_or(0, |r| r.rows.len())
+                        + self
+                            .result_edit
+                            .borrow()
+                            .as_ref()
+                            .map_or(0, |e| e.edits.inserts.len().saturating_sub(1));
+                    window.set_grid_selected_row(i32::try_from(row).unwrap_or(-1));
+                    window.set_grid_selected_col(0);
+                },
+            },
+            "delete-row" => match which {
+                Which::Data => self.data_delete_row(window, r1, r2),
+                Which::Query => self.stage(window, which, |edits, loaded| {
+                    for row in (r1..=r2).rev() {
+                        edits.toggle_delete(loaded.len(), row);
+                    }
+                }),
+            },
+            "duplicate-row" => {
+                let key: Vec<usize> = match which {
+                    Which::Data => self.data_edit_shape().map(|(_, k)| k).unwrap_or_default(),
+                    Which::Query => self
+                        .result_edit
+                        .borrow()
+                        .as_ref()
+                        .map(|e| e.key.clone())
+                        .unwrap_or_default(),
+                };
+                self.stage(window, which, |edits, loaded| {
+                    for r in r1..=r2 {
+                        edits.duplicate(loaded, r, &key);
+                    }
+                });
             },
             "set-null" | "revert" => {
                 let cols = Self::block_columns(window, which, c1, c2);
@@ -1021,6 +1380,35 @@ fn insert_literal(value: Option<&str>, kind: &str) -> String {
 
 /// Columns the user hid, per grid scope.
 pub(super) type Hidden = HashMap<String, HashSet<String>>;
+
+/// Column indexes in screen order: the names the user dragged into place first (those this
+/// result has), then the rest in result order.
+fn display_order(columns: &[GridColumn], saved: &[String]) -> Vec<usize> {
+    let mut order: Vec<usize> = saved
+        .iter()
+        .filter_map(|n| columns.iter().position(|c| c.name.as_str() == n))
+        .collect();
+    order.dedup();
+    for i in 0..columns.len() {
+        if !order.contains(&i) {
+            order.push(i);
+        }
+    }
+    order
+}
+
+/// Give each column its screen position and its offset, in `order`; returns the total width.
+fn lay_out(columns: &mut [GridColumn], order: &[usize]) -> f32 {
+    let mut offset = 0.0;
+    for (pos, &i) in order.iter().enumerate() {
+        if let Some(column) = columns.get_mut(i) {
+            column.pos = i32::try_from(pos).unwrap_or(0);
+            column.offset = offset;
+            offset += column.width;
+        }
+    }
+    offset
+}
 
 impl Controller {
     /// Header menu: order by a column, or copy its name.

@@ -254,7 +254,7 @@ pub fn read_plan(lines: &[String]) -> Plan {
             let opclass = after
                 .split("metric=")
                 .nth(1)
-                .map(|m| m.trim_end_matches(')').trim().to_owned())
+                .map(|m| m.split(')').next().unwrap_or_default().trim().to_owned())
                 .unwrap_or_default();
             return Plan::Index { name, opclass };
         }
@@ -363,5 +363,17 @@ mod tests {
             vec!["VectorKnn: zz_docs exact scan, no HNSW index for vector_l2_ops (k=3)".to_owned()];
         assert_eq!(read_plan(&exact), Plan::Exact);
         assert_eq!(read_plan(&["Seq Scan".to_owned()]), Plan::Other);
+    }
+
+    #[test]
+    fn the_metric_is_read_without_the_cost_that_follows_it() {
+        let plan = read_plan(&["    VectorKnn: t using HNSW index t_emb (k=1, metric=vector_cosine_ops) (est. rows=1 cost=300.0)".to_owned()]);
+        assert_eq!(
+            plan,
+            Plan::Index {
+                name: "t_emb".into(),
+                opclass: "vector_cosine_ops".into()
+            }
+        );
     }
 }

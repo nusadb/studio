@@ -89,6 +89,32 @@ impl EditSet {
         self.inserts.push(vec![Value::Default; columns]);
     }
 
+    /// A new row copied from row `row` (loaded or new, staged edits included); the key
+    /// columns are left to their default so a generated key gets a fresh value.
+    pub fn duplicate(&mut self, loaded: &[Vec<Option<String>>], row: usize, key: &[usize]) {
+        let values: Vec<Value> = if row >= loaded.len() {
+            match self.inserts.get(row - loaded.len()) {
+                Some(v) => v.clone(),
+                None => return,
+            }
+        } else {
+            loaded[row]
+                .iter()
+                .enumerate()
+                .map(|(c, v)| match self.updates.get(&(row, c)) {
+                    Some(staged) => staged.clone(),
+                    None => v.clone().map_or(Value::Null, Value::Text),
+                })
+                .collect()
+        };
+        let values = values
+            .into_iter()
+            .enumerate()
+            .map(|(c, v)| if key.contains(&c) { Value::Default } else { v })
+            .collect();
+        self.inserts.push(values);
+    }
+
     /// Delete row `row` — or, if it is already marked, take the mark back. A new row is simply
     /// dropped.
     pub fn toggle_delete(&mut self, loaded: usize, row: usize) {
@@ -230,6 +256,20 @@ fn literal(value: &Value, data_type: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_duplicate_copies_values_but_not_the_key() {
+        let loaded = vec![vec![Some("1".to_owned()), Some("a".to_owned()), None]];
+        let mut e = EditSet::default();
+        e.set(&loaded, 0, 1, Value::Text("b".into()));
+        e.duplicate(&loaded, 0, &[0]);
+        assert_eq!(
+            e.inserts[0],
+            vec![Value::Default, Value::Text("b".into()), Value::Null]
+        );
+        e.duplicate(&loaded, 1, &[0]);
+        assert_eq!(e.inserts.len(), 2);
+    }
 
     fn columns() -> Vec<Column> {
         vec![

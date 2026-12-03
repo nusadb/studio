@@ -22,11 +22,11 @@ use crate::vector::{self, Metric, Plan};
 /// The table a tab works on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Subject {
-    id: String,
-    server: u32,
-    database: String,
-    schema: String,
-    table: String,
+    pub(super) id: String,
+    pub(super) server: u32,
+    pub(super) database: String,
+    pub(super) schema: String,
+    pub(super) table: String,
 }
 
 #[derive(Debug, Clone)]
@@ -246,7 +246,7 @@ fn card(s: &ColumnStats) -> ProfileCard {
 
 impl Controller {
     /// The table open on the Data screen, and its catalog columns once read.
-    fn analysis_subject(&self) -> Option<(Subject, Vec<ColumnDef>, Vec<String>)> {
+    pub(super) fn analysis_subject(&self) -> Option<(Subject, Vec<ColumnDef>, Vec<String>)> {
         let node = self.page.borrow().clone()?;
         let Node::Object {
             server,
@@ -1083,15 +1083,15 @@ impl Controller {
                         })
                         .unwrap_or_default();
                     match vector::read_plan(&plan_lines) {
-                        Plan::Index { name, .. } => {
+                        // Short, so the strip keeps room for recall and the timing; the index
+                        // itself is listed in the column's card.
+                        Plan::Index { .. } => {
                             store.set_plan("index".into());
-                            store.set_plan_text(format!("HNSW index {name}").into());
+                            store.set_plan_text("HNSW index".into());
                         },
                         Plan::Exact => {
                             store.set_plan("exact".into());
-                            store.set_plan_text(
-                                format!("Exact scan: no HNSW index for {label}").into(),
-                            );
+                            store.set_plan_text(format!("Exact scan, no {label} index").into());
                         },
                         Plan::Other => store.set_plan(SharedString::new()),
                     }
@@ -1266,6 +1266,9 @@ impl Controller {
             if Self::has_vectors(columns) {
                 out.push(("vectors", "Vectors"));
             }
+            if !super::search_view::search_columns(columns).is_empty() {
+                out.push(("search", "Search"));
+            }
         }
         out
     }
@@ -1413,11 +1416,10 @@ impl Controller {
                         #[allow(clippy::cast_precision_loss)]
                         let pct = hit as f64 / truth.len() as f64 * 100.0;
                         format!(
-                            "Recall@{} {hit} / {} ({pct:.0} %){}",
-                            truth.len(),
+                            "Recall {hit}/{} · {pct:.0} %{}",
                             truth.len(),
                             if hit < truth.len() {
-                                ": raise ef_search for more"
+                                ", raise ef_search"
                             } else {
                                 ""
                             }

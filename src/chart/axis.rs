@@ -106,11 +106,18 @@ pub fn value_axis(values: impl Iterator<Item = f64>, from_zero: bool) -> (f64, f
     }
     let (start, end, ticks) = nice_ticks(lo, hi);
     let label = unit_format(ticks.iter().map(|t| t.abs()).fold(0.0, f64::max));
+    let mut labels: Vec<String> = ticks.iter().map(|t| label(*t)).collect();
+    // A short form that rounds two ticks to the same text (101.5 and 102 as "102") says
+    // nothing; those axes get the numbers in full.
+    if labels.windows(2).any(|w| w[0] == w[1]) {
+        labels = ticks.iter().map(|t| exact(*t)).collect();
+    }
     let ticks = ticks
         .iter()
-        .map(|t| Tick {
+        .zip(labels)
+        .map(|(t, label)| Tick {
             at: (t - start) / (end - start),
-            label: label(*t),
+            label,
         })
         .collect();
     (start, end, ticks)
@@ -450,6 +457,14 @@ mod tests {
         assert!(ticks.len() >= 4 && ticks.len() <= 8);
         let days = time_ticks(lo, lo + 5.0);
         assert_eq!(days.first().map(|t| t.label.as_str()), Some("2026-01-10"));
+    }
+
+    #[test]
+    fn a_narrow_axis_keeps_its_ticks_apart() {
+        let (_, _, ticks) = value_axis([101.0, 102.0, 103.0].into_iter(), false);
+        let labels: Vec<&str> = ticks.iter().map(|t| t.label.as_str()).collect();
+        assert!(labels.contains(&"101.5"), "{labels:?}");
+        assert!(labels.windows(2).all(|w| w[0] != w[1]), "{labels:?}");
     }
 
     #[test]

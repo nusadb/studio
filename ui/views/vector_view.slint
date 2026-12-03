@@ -510,8 +510,11 @@ export component VectorView inherits Rectangle {
             }
 
             // How the search ran.
+            // Every text here shortens with an ellipsis, so a long index name or result line never
+            // widens the panel past the window.
             if VectorStore.view == "search" && (root.plan != "" || root.summary != ""): Rectangle {
                 height: 36px;
+                clip: true;
 
                 HorizontalLayout {
                     padding-left: Metrics.s3;
@@ -523,7 +526,7 @@ export component VectorView inherits Rectangle {
 
                         Rectangle {
                             height: 22px;
-                            width: plan-row.preferred-width;
+                            width: min(plan-row.preferred-width, 240px);
                             border-radius: 11px;
                             background: root.plan == "index" ? Theme.success.with-alpha(0.14) : Theme.warning.with-alpha(0.16);
 
@@ -548,6 +551,9 @@ export component VectorView inherits Rectangle {
                                     color: Theme.foreground;
                                     font-size: Metrics.text-xs;
                                     vertical-alignment: center;
+                                    overflow: elide;
+                                    min-width: 0px;
+                                    horizontal-stretch: 1;
                                 }
                             }
                         }
@@ -587,11 +593,14 @@ export component VectorView inherits Rectangle {
 
                     if VectorStore.recall != "": VerticalLayout {
                         alignment: center;
+                        min-width: 0px;
 
                         Text {
                             text: VectorStore.recall;
                             color: Theme.foreground;
                             font-size: Metrics.text-sm;
+                            overflow: elide;
+                            min-width: 0px;
                         }
                     }
 
@@ -599,12 +608,15 @@ export component VectorView inherits Rectangle {
 
                     VerticalLayout {
                         alignment: center;
+                        min-width: 0px;
 
                         Text {
                             text: root.busy ? "Working…" : root.summary;
                             color: Theme.muted-fg;
                             font-size: Metrics.text-sm;
                             font-family: Metrics.font-mono;
+                            overflow: elide;
+                            min-width: 0px;
                         }
                     }
 
@@ -747,16 +759,24 @@ export component VectorView inherits Rectangle {
             if VectorStore.view == "map": HorizontalLayout {
                 vertical-stretch: 1;
 
-                map-area := Rectangle {
+                Rectangle {
                     horizontal-stretch: 1;
                     clip: true;
 
-                    for p[pi] in VectorStore.map-points: MapDot {
-                        point: p;
-                        area-w: map-area.width;
-                        area-h: map-area.height;
-                        picked => {
-                            VectorStore.map-pick(pi);
+                    // A margin all round, so the outermost points are not cut by the panel edge.
+                    map-area := Rectangle {
+                        x: 24px;
+                        y: 20px;
+                        width: parent.width - 48px;
+                        height: parent.height - 40px;
+
+                        for p[pi] in VectorStore.map-points: MapDot {
+                            point: p;
+                            area-w: map-area.width;
+                            area-h: map-area.height;
+                            picked => {
+                                VectorStore.map-pick(pi);
+                            }
                         }
                     }
                 }

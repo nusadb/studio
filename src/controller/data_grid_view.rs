@@ -78,16 +78,35 @@ impl Controller {
         } else {
             format!(" WHERE {filter}")
         };
-        let order = state
-            .sort
-            .as_ref()
-            .map_or_else(String::new, |(column, desc)| {
-                format!(
-                    " ORDER BY {}{}",
-                    quote_ident(column),
-                    if *desc { " DESC" } else { "" }
-                )
-            });
+        let order = match &state.sort {
+            Some((column, desc)) => format!(
+                " ORDER BY {}{}",
+                quote_ident(column),
+                if *desc { " DESC" } else { "" }
+            ),
+            // Without a sort the pages come in key order, so paging neither repeats nor skips
+            // a row; the key is known once the table is described.
+            None => {
+                let node = Node::Object {
+                    server: state.server,
+                    database: state.database.clone(),
+                    schema: state.schema.clone(),
+                    name: state.name.clone(),
+                    kind: state.kind,
+                };
+                match self.info.borrow().get(&node.id()) {
+                    Some(Load::Loading) => {
+                        self.data_awaits_key.set(true);
+                        self.data_loading.set(true);
+                        self.publish_data(window);
+                        return;
+                    },
+                    Some(Load::Ready(info)) => key_order(info),
+                    _ => String::new(),
+                }
+            },
+        };
+        self.data_awaits_key.set(false);
         let statements = vec![
             format!("SELECT count(*) FROM {from}{clause}"),
             format!(
@@ -371,6 +390,9 @@ impl Controller {
         if state.kind != ObjectKind::Table {
             return Err("Read-only: views cannot be edited".to_owned());
         }
+        if self.server_read_only(state.server) {
+            return Err("Read-only connection".to_owned());
+        }
         let node = Node::Object {
             server: state.server,
             database: state.database.clone(),
@@ -640,6 +662,8 @@ impl Controller {
             state.edits = EditSet::default();
         }
         window.set_data_cell_open(false);
+        // A failed save's message is about the edits just thrown away.
+        window.set_data_error("".into());
         self.render_data(window);
         self.publish_data(window);
     }
@@ -828,4 +852,21 @@ impl Controller {
         self.publish_target(window);
         self.load_data(window);
     }
+}
+
+/// ` ORDER BY` the primary key of `info`, or nothing when the table has none.
+fn key_order(info: &crate::backend::ObjectInfo) -> String {
+    info.constraints
+        .iter()
+        .find(|c| c.kind == "PRIMARY KEY" && !c.columns.is_empty())
+        .map_or_else(String::new, |pk| {
+            format!(
+                " ORDER BY {}",
+                pk.columns
+                    .iter()
+                    .map(|c| quote_ident(c))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        })
 }

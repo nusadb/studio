@@ -1,0 +1,101 @@
+import { Theme, Metrics } from "../theme.slint";
+
+// A small right-click menu in the app's own style: entries with an optional shortcut on the
+// right, "-" for a separator. Call `open(x, y)` with
+// the pointer's position inside the parent. `off[i]` greys out entry i.
+export component QuickMenu {
+    in property <[string]> items;
+    in property <[string]> keys;
+    in property <[bool]> off;
+    in property <length> menu-width: 230px;
+    callback pick(string);
+
+    property <length> at-x;
+    // The entry picked, run once the popup has closed: closing gives the keyboard back to
+    // what had it before, which would otherwise take it from a dialog the entry opened.
+    property <string> picked;
+    property <length> at-y;
+    width: 0;
+    height: 0;
+
+    public function open(x: length, y: length) {
+        self.at-x = x;
+        self.at-y = y;
+        popup.show();
+    }
+
+    later := Timer {
+        interval: 30ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            root.pick(root.picked);
+        }
+    }
+
+    popup := PopupWindow {
+        x: root.at-x;
+        y: root.at-y;
+        width: root.menu-width;
+        height: list.preferred-height + 8px;
+
+        Rectangle {
+            border-radius: Metrics.radius;
+            border-width: 1px;
+            border-color: Theme.border;
+            background: Theme.popover;
+            drop-shadow-blur: 12px;
+            drop-shadow-color: #00000040;
+            drop-shadow-offset-y: 3px;
+
+            list := VerticalLayout {
+                y: 4px;
+                height: self.preferred-height;
+
+                for label[i] in root.items: Rectangle {
+                    height: label == "-" ? 9px : 26px;
+
+                    if label == "-": Rectangle {
+                        x: 8px;
+                        width: parent.width - 16px;
+                        height: 1px;
+                        background: Theme.border;
+                    }
+
+                    if label != "-": Rectangle {
+                        property <bool> dim: i < root.off.length && root.off[i];
+                        x: 4px;
+                        width: parent.width - 8px;
+                        border-radius: Metrics.radius-sm;
+                        background: touch.has-hover && !self.dim ? Theme.primary.with-alpha(0.18) : Colors.transparent;
+
+                        Text {
+                            x: 10px;
+                            text: label;
+                            color: parent.dim ? Theme.muted-fg.with-alpha(0.6) : Theme.foreground;
+                            font-size: Metrics.text-sm;
+                            vertical-alignment: center;
+                        }
+
+                        Text {
+                            x: parent.width - self.width - 10px;
+                            text: i < root.keys.length ? root.keys[i] : "";
+                            color: Theme.muted-fg;
+                            font-size: Metrics.text-xs;
+                            vertical-alignment: center;
+                        }
+
+                        touch := TouchArea {
+                            enabled: !parent.dim;
+                            clicked => {
+                                root.picked = label;
+                                later.running = true;
+                                popup.close();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

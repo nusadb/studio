@@ -2,9 +2,8 @@ import { Theme, Metrics, PaletteStore } from "../theme.slint";
 import { Keys } from "../keys.slint";
 import { Icon } from "../components/icon.slint";
 import { AppButton } from "../components/app_button.slint";
-import { StatusDot } from "../components/status_dot.slint";
 
-// Top chrome: identity, what Studio is pointed at, and the theme switch.
+// Top chrome: identity, a production warning, the command palette and the panel switch.
 //
 // Run and transaction controls live on the editor's own toolbar, next to the text they act
 // on; a second copy up here only made it unclear which one to press.
@@ -12,14 +11,10 @@ import { StatusDot } from "../components/status_dot.slint";
 // The reference mockup draws macOS traffic lights here; Studio does not, because Slint lets
 // the operating system draw the real window decorations.
 export component TopBar inherits Rectangle {
-    in property <string> connection-label: "Not connected";
-    in property <string> connection-status: "disconnected";
-    in property <bool> connected: false;
     in property <string> env: "";
     in property <bool> inspector-visible: true;
     // Whether the current screen has a details panel at all.
     in property <bool> inspector-available: true;
-    callback open-connections();
     callback toggle-inspector();
 
     min-height: Metrics.topbar-h;
@@ -74,133 +69,93 @@ export component TopBar inherits Rectangle {
             }
         }
 
-        // ── Active target ────────────────────────────────────────────────────
-        VerticalLayout {
+        // ── Production warning ───────────────────────────────────────────────
+        // The editor toolbar already names the target; this bar only warns when it is a
+        // production server, the one place where running the wrong script costs
+        // something.
+        if root.env == "prod": VerticalLayout {
             alignment: center;
             horizontal-stretch: 0;
 
-            switcher := Rectangle {
-                height: 26px;
-                border-radius: Metrics.radius;
-                background: switcher-touch.has-hover ? Theme.muted : Colors.transparent;
+            Rectangle {
+                height: 18px;
+                border-radius: Metrics.radius-sm;
+                background: Theme.env-prod.with-alpha(0.16);
 
                 HorizontalLayout {
-                    padding-left: Metrics.s2;
-                    padding-right: Metrics.s2;
-                    spacing: 7px;
-
-                    VerticalLayout {
-                        alignment: center;
-
-                        StatusDot {
-                            status: root.connection-status;
-                            diameter: 7px;
-                        }
-                    }
+                    padding-left: 6px;
+                    padding-right: 6px;
 
                     Text {
-                        text: root.connection-label;
-                        color: root.connected ? Theme.foreground : Theme.muted-fg;
-                        font-size: Metrics.text-sm;
-                        font-family: root.connected ? Metrics.font-mono : Metrics.font-ui;
+                        text: "PRODUCTION";
+                        color: Theme.env-prod;
+                        font-size: 10px;
+                        font-weight: 600;
+                        letter-spacing: 0.4px;
                         vertical-alignment: center;
-                    }
-
-                    // Production gets a word, not just a colour: it is the one environment
-                    // where running the wrong script costs something.
-                    if root.env == "prod": VerticalLayout {
-                        alignment: center;
-
-                        Rectangle {
-                            height: 16px;
-                            border-radius: Metrics.radius-sm;
-                            background: Theme.env-prod.with-alpha(0.16);
-
-                            HorizontalLayout {
-                                padding-left: 5px;
-                                padding-right: 5px;
-
-                                Text {
-                                    text: "PRODUCTION";
-                                    color: Theme.env-prod;
-                                    font-size: 10px;
-                                    font-weight: 600;
-                                    letter-spacing: 0.4px;
-                                    vertical-alignment: center;
-                                }
-                            }
-                        }
-                    }
-                }
-
-                switcher-touch := TouchArea {
-                    mouse-cursor: MouseCursor.pointer;
-                    clicked => {
-                        root.open-connections();
                     }
                 }
             }
         }
 
         Rectangle { }
+    }
 
-        // ── Command palette ──────────────────────────────────────────────────
-        VerticalLayout {
-            alignment: center;
-            horizontal-stretch: 0;
+    // ── Command palette ──────────────────────────────────────────────────────
+    // Centred on the window, not on the space the wordmark leaves.
+    VerticalLayout {
+        x: (root.width - 260px) / 2;
+        width: 260px;
+        alignment: center;
 
-            find := Rectangle {
-                width: 260px;
-                height: 26px;
-                border-radius: Metrics.radius;
-                border-width: 1px;
-                border-color: Theme.border;
-                background: find-touch.has-hover ? Theme.muted : Theme.input-bg;
+        find := Rectangle {
+            width: 260px;
+            height: 26px;
+            border-radius: Metrics.radius;
+            border-width: 1px;
+            border-color: Theme.border;
+            background: find-touch.has-hover ? Theme.muted : Theme.input-bg;
 
-                HorizontalLayout {
-                    padding-left: 8px;
-                    padding-right: 8px;
-                    spacing: 6px;
+            HorizontalLayout {
+                padding-left: 8px;
+                padding-right: 8px;
+                spacing: 6px;
 
-                    VerticalLayout {
-                        alignment: center;
-                        horizontal-stretch: 0;
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
 
-                        Icon {
-                            name: "search";
-                            tint: Theme.muted-fg;
-                            size: 12px;
-                        }
-                    }
-
-                    Text {
-                        text: "Search actions, tables, settings";
-                        color: Theme.muted-fg;
-                        font-size: Metrics.text-sm;
-                        vertical-alignment: center;
-                        overflow: elide;
-                    }
-
-                    Text {
-                        text: Keys.mac ? "⌘K" : "Ctrl+K";
-                        color: Theme.gutter-fg;
-                        font-size: Metrics.text-xs;
-                        font-family: Metrics.font-mono;
-                        vertical-alignment: center;
-                        horizontal-stretch: 0;
+                    Icon {
+                        name: "search";
+                        tint: Theme.muted-fg;
+                        size: 12px;
                     }
                 }
 
-                find-touch := TouchArea {
-                    mouse-cursor: MouseCursor.pointer;
-                    clicked => {
-                        PaletteStore.open = true;
-                    }
+                Text {
+                    text: "Search actions, tables, settings";
+                    color: Theme.muted-fg;
+                    font-size: Metrics.text-sm;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                Text {
+                    text: Keys.mac ? "⌘K" : "Ctrl+K";
+                    color: Theme.gutter-fg;
+                    font-size: Metrics.text-xs;
+                    font-family: Metrics.font-mono;
+                    vertical-alignment: center;
+                    horizontal-stretch: 0;
+                }
+            }
+
+            find-touch := TouchArea {
+                mouse-cursor: MouseCursor.pointer;
+                clicked => {
+                    PaletteStore.open = true;
                 }
             }
         }
-
-        Rectangle { }
-
     }
 }

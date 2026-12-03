@@ -45,6 +45,31 @@ pub fn statement_at(script: &str, offset: usize) -> Option<String> {
     last
 }
 
+/// The outline of a script: for each statement, the byte offset where its code starts (after
+/// any comments above it) and its first line of code.
+#[must_use]
+pub fn outline(script: &str) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    for (start, end) in spans(script) {
+        let raw = &script[start..end];
+        if is_only_comments(raw.trim()) {
+            continue;
+        }
+        let mut at = start;
+        for line in raw.split_inclusive('\n') {
+            let code = line.trim();
+            if code.is_empty() || code.starts_with("--") {
+                at += line.len();
+                continue;
+            }
+            let lead = line.len() - line.trim_start().len();
+            out.push((at + lead, code.to_owned()));
+            break;
+        }
+    }
+    out
+}
+
 /// Byte ranges of the statements of `script`, the separating `;` excluded.
 fn spans(script: &str) -> Vec<(usize, usize)> {
     let bytes = script.as_bytes();
@@ -220,5 +245,16 @@ mod tests {
             vec!["-- header\n-- more\n\nSELECT 1"]
         );
         assert!(split_statements("  -- nothing\n /* at all */ ;;").is_empty());
+    }
+
+    #[test]
+    fn the_outline_points_at_each_statements_first_line_of_code() {
+        let script =
+            "-- setup\nSELECT 1;\n\n  -- next\n  UPDATE t\n  SET a = 1;\n-- only a comment\n";
+        let found = outline(script);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0], (9, "SELECT 1".to_owned()));
+        assert_eq!(&script[found[1].0..found[1].0 + 8], "UPDATE t");
+        assert_eq!(found[1].1, "UPDATE t");
     }
 }

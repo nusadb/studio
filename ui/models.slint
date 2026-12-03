@@ -46,6 +46,8 @@ export struct ServerRow {
     // Why the last connection failed.
     error: string,
     metrics: string,
+    read-only: bool,
+    init-sql: string,
 }
 
 // One visible line of the object tree.
@@ -132,6 +134,8 @@ export struct GridColumn {
     sort: string,
     // Distance from the first column's left edge, for scrolling a cell into view.
     offset: length,
+    // Place on screen, left to right; columns can be dragged out of their result order.
+    pos: int,
 }
 
 // One cell of a result grid. `null` distinguishes SQL NULL from the text "NULL".
@@ -165,6 +169,7 @@ export struct ResultPart {
     label: string,
     sql: string,
     rows: string,
+    pinned: bool,
 }
 
 export struct HistoryRow {
@@ -227,6 +232,20 @@ export struct DesignIndex {
     predicate: string,
     // "" | "new" | "changed"
     state: string,
+}
+
+// One distinct value of a column in "Filter by values…".
+// One statement in the script outline.
+export struct OutlineRow {
+    line: string,
+    text: string,
+}
+
+export struct ValueChoice {
+    text: string,
+    null: bool,
+    count: string,
+    on: bool,
 }
 
 // One difference found by schema or data compare.
@@ -314,6 +333,49 @@ export struct MonTile {
 export struct MonDb {
     name: string,
     stopped: bool,
+}
+
+// One saved server in the Monitor's overview of every server.
+// One server's line in the activity chart.
+export struct MonLine {
+    name: string,
+    // In a 1000 × 200 box.
+    path: string,
+    // Index into Theme.series.
+    colour: int,
+    // The latest value, formatted.
+    now: string,
+    // The server the tiles above belong to: drawn thicker.
+    watched: bool,
+}
+
+export struct MonServer {
+    id: int,
+    name: string,
+    env: string,
+    // "ok" | "warn" | "bad" | "down" | "none" (no endpoint) | "loading"
+    state: string,
+    active: string,
+    qps: string,
+    eps: string,
+    note: string,
+    current: bool,
+}
+
+// One of Studio's own sessions to the watched server.
+export struct MonSession {
+    database: string,
+    // "running" | "txn" | "idle"
+    state: string,
+    // "Running 3.2 s", "Idle 2 min"
+    label: string,
+    sql: string,
+}
+
+// A server setting read with SHOW.
+export struct MonSetting {
+    name: string,
+    value: string,
 }
 
 // A prepared (two-phase) transaction waiting for COMMIT / ROLLBACK PREPARED.

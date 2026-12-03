@@ -492,7 +492,7 @@ impl TreeState {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            show_system: true,
+            show_system: false,
             column_types: true,
             ..Self::default()
         }
@@ -506,6 +506,15 @@ impl TreeState {
             self.counts.insert(id.to_owned(), n);
         }
         self.details.insert(id.to_owned(), load);
+    }
+
+    /// What has been loaded for the object `id`, if it has.
+    #[must_use]
+    pub fn info(&self, id: &str) -> Option<&ObjectInfo> {
+        match self.details.get(id) {
+            Some(Load::Ready(info)) => Some(info),
+            _ => None,
+        }
     }
 
     /// Record the roles of a database.
@@ -837,7 +846,7 @@ impl TreeState {
         }
     }
 
-    /// Children of a server: the Databases folder, Administer and System Info.
+    /// Children of a server: the Databases folder, Server Monitor and System Info.
     fn server_children(&self, server: u32, needle: &str, out: &mut Vec<Row>) -> bool {
         let open = self.expanded.contains(&Node::Server(server).id());
         let Some(load) = self.databases.get(&server) else {
@@ -865,7 +874,7 @@ impl TreeState {
                 let mut any = emit(out, row, children, needle, hit);
                 let admin = self.row(
                     &folder("administer"),
-                    "Administer".into(),
+                    "Server Monitor".into(),
                     "monitor",
                     1,
                     false,
@@ -1584,6 +1593,7 @@ mod tests {
     fn the_full_hierarchy_unfolds_level_by_level() {
         let servers = [server(1, "a")];
         let mut tree = TreeState::new();
+        tree.show_system = true;
         tree.toggle(&server_node_id(1));
         tree.set_databases(1, Ok(vec!["nusadb".into()]));
         let db = Node::Database {
@@ -1631,7 +1641,7 @@ mod tests {
                 "orders",
                 "Views",
                 "Roles",
-                "Administer",
+                "Server Monitor",
                 "System Info"
             ]
         );

@@ -34,6 +34,9 @@ rust_xlsxwriter = { version = "0.104", default-features = false }
 keyring = { version = "3.6", features = ["apple-native", "windows-native", "async-secret-service", "crypto-rust", "tokio"] }
 # Excel and OpenDocument imports: a pure-Rust reader for .xlsx, .xlsm, .xls and .ods.
 calamine = "0.38"
+# Parquet exports (pandas, Spark): the low-level writer only, without Arrow, with
+# Snappy compression (pure Rust).
+parquet = { version = "60", default-features = false, features = ["snap"] }
 
 [build-dependencies]
 slint-build = "1"

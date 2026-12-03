@@ -701,4 +701,16 @@ export component Icon inherits Rectangle {
         fill: Colors.transparent;
         commands: "M 8 2.2 L 9.8 6 L 13.8 6.4 L 10.8 9.1 L 11.7 13.2 L 8 11.1 L 4.3 13.2 L 5.2 9.1 L 2.2 6.4 L 6.2 6 Z";
     }
+
+    // A push pin: a pinned result tab.
+    if root.name == "pin": Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        stroke: root.tint;
+        stroke-width: 1.2px;
+        fill: Colors.transparent;
+        commands: "M 6 2 L 10 2 L 9.4 6.2 L 11.6 8.6 L 4.4 8.6 L 6.6 6.2 Z M 8 8.6 L 8 14";
+    }
 }

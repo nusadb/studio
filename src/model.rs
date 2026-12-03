@@ -118,6 +118,12 @@ pub struct ConnectionParams {
     pub ca_path: String,
     /// Reach the server through this SSH host.
     pub ssh: Option<SshTunnel>,
+    /// Refuse every statement that writes (checked by Studio; the engine has no read-only
+    /// session yet).
+    pub read_only: bool,
+    /// Statements run on every new session before anything else, separated by
+    /// `;`.
+    pub init_sql: String,
 }
 
 impl ConnectionParams {
@@ -151,6 +157,8 @@ impl Default for ConnectionParams {
             tls: false,
             ca_path: String::new(),
             ssh: None,
+            read_only: false,
+            init_sql: String::new(),
         }
     }
 }
@@ -299,6 +307,10 @@ pub struct ServerDraft {
     pub ssh_user: String,
     pub ssh_key: String,
     pub ssh_password: String,
+    /// Only statements that read are allowed.
+    pub read_only: bool,
+    /// Bootstrap statements, as typed.
+    pub init_sql: String,
 }
 
 impl Default for ServerDraft {
@@ -324,6 +336,8 @@ impl Default for ServerDraft {
             ssh_user: String::new(),
             ssh_key: String::new(),
             ssh_password: String::new(),
+            read_only: false,
+            init_sql: String::new(),
         }
     }
 }
@@ -375,6 +389,8 @@ impl ServerDraft {
                 .as_ref()
                 .map(|t| t.password.clone())
                 .unwrap_or_default(),
+            read_only: profile.params.read_only,
+            init_sql: profile.params.init_sql.clone(),
         }
     }
 
@@ -456,6 +472,8 @@ impl ServerDraft {
                 tls: self.tls,
                 ca_path: ca_path.to_owned(),
                 ssh,
+                read_only: self.read_only,
+                init_sql: self.init_sql.trim().to_owned(),
             },
         })
     }

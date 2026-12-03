@@ -15,13 +15,75 @@ pub struct Risk {
     pub reasons: Vec<String>,
 }
 
+/// Whether `sql` only reads: a query, a plan of one, a setting, or transaction control.
+/// Anything else (and `SELECT … INTO`, `FOR UPDATE`, a data-changing CTE, `EXPLAIN ANALYZE`
+/// of a write) counts as a write on a read-only connection.
+#[must_use]
+pub fn is_read(sql: &str) -> bool {
+    let words: Vec<String> = bare_words(sql).iter().map(|w| w.to_uppercase()).collect();
+    let Some(first) = words.first().map(String::as_str) else {
+        return true;
+    };
+    let has = |w: &str| words.iter().any(|x| x == w);
+    let writes = || {
+        ["INSERT", "UPDATE", "DELETE", "MERGE", "TRUNCATE", "COPY"]
+            .iter()
+            .any(|w| has(w))
+    };
+    match first {
+        "SELECT" | "VALUES" | "TABLE" => {
+            !has("INTO") && !(has("FOR") && has("UPDATE")) && !writes()
+        },
+        "WITH" => !writes() && !has("INTO"),
+        "EXPLAIN" => !has("ANALYZE") || !writes(),
+        "SHOW" | "SET" | "RESET" | "BEGIN" | "START" | "COMMIT" | "END" | "ROLLBACK"
+        | "SAVEPOINT" | "RELEASE" | "LISTEN" | "UNLISTEN" | "FETCH" | "CLOSE" | "DECLARE"
+        | "DISCARD" => true,
+        _ => false,
+    }
+}
+
+/// `KIND name` of a CREATE or DROP, upper-cased and without schema or `IF [NOT] EXISTS`, so a
+/// DROP can be matched to a CREATE of the same object.
+fn created_name(words: &[String]) -> Option<String> {
+    let mut rest = words.iter().skip(1).map(String::as_str).filter(|w| {
+        !matches!(
+            *w,
+            "IF" | "NOT" | "EXISTS" | "OR" | "REPLACE" | "TEMP" | "TEMPORARY" | "UNLOGGED"
+        )
+    });
+    let mut kind = rest.next()?.to_owned();
+    if kind == "MATERIALIZED" {
+        kind = format!("MATERIALIZED {}", rest.next()?);
+    }
+    let name = rest.next()?;
+    let name = name.rsplit('.').next().unwrap_or(name).trim_matches('"');
+    let name = name.split('(').next().unwrap_or(name);
+    Some(format!("{kind} {name}"))
+}
+
 /// The confirmation `statements` need, if any. `production` is the server's environment tag.
 #[must_use]
 pub fn assess(statements: &[String], production: bool) -> Option<Risk> {
     let mut reasons = Vec::new();
+    // Objects the script itself creates: dropping one later (a scratch table) loses nothing
+    // that existed before the script ran.
+    let mut made: Vec<String> = Vec::new();
     for sql in statements {
         let raw = bare_words(sql);
         let words: Vec<String> = raw.iter().map(|w| w.to_uppercase()).collect();
+        if words.first().is_some_and(|w| w == "CREATE") {
+            if let Some(name) = created_name(&words) {
+                made.push(name);
+            }
+            continue;
+        }
+        if words.first().is_some_and(|w| w == "DROP")
+            && let Some(name) = created_name(&words)
+            && made.contains(&name)
+        {
+            continue;
+        }
         let headline = |words: &[String]| named(words, &raw);
         let first = words.first().map_or("", String::as_str);
         let has = |w: &str| words.iter().any(|x| x == w);
@@ -204,6 +266,60 @@ fn bare_words(sql: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_are_told_from_writes() {
+        for sql in [
+            "SELECT * FROM t",
+            "with x as (select 1) select * from x",
+            "EXPLAIN SELECT 1",
+            "SHOW search_path",
+            "BEGIN",
+            "select 'insert into t' as s",
+        ] {
+            assert!(is_read(sql), "{sql}");
+        }
+        for sql in [
+            "INSERT INTO t VALUES (1)",
+            "UPDATE t SET a = 1",
+            "CREATE TABLE t (a INT)",
+            "SELECT * INTO t2 FROM t",
+            "SELECT * FROM t FOR UPDATE",
+            "WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d",
+            "EXPLAIN ANALYZE DELETE FROM t",
+            "VACUUM",
+            "GRANT SELECT ON t TO r",
+        ] {
+            assert!(!is_read(sql), "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_scratch_table_of_the_script_is_not_a_loss() {
+        let script = |s: &[&str]| s.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+        assert!(
+            assess(
+                &script(&[
+                    "CREATE TABLE t (id INT)",
+                    "INSERT INTO t VALUES (1)",
+                    "DROP TABLE t"
+                ]),
+                false
+            )
+            .is_none()
+        );
+        assert!(
+            assess(
+                &script(&[
+                    "CREATE TABLE IF NOT EXISTS public.t(id INT)",
+                    "DROP TABLE IF EXISTS t"
+                ]),
+                false
+            )
+            .is_none()
+        );
+        assert!(assess(&script(&["CREATE TABLE a (id INT)", "DROP TABLE b"]), false).is_some());
+    }
 
     fn check(sql: &str, production: bool) -> Option<Vec<String>> {
         assess(&[sql.to_owned()], production).map(|r| r.reasons)

@@ -3,15 +3,22 @@
 #[allow(clippy::wildcard_imports)]
 use super::*;
 use crate::compare::{self, Change, DataDiff, Difference, Snapshot};
+use crate::transfer;
+use std::collections::HashSet;
 
 /// The most rows read from each table for data compare.
 const MAX_ROWS: usize = 200_000;
+
+/// The most rows copied from one table by Transfer.
+const TRANSFER_ROWS: usize = 1_000_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) enum Mode {
     #[default]
     Schema,
     Data,
+    /// Copy tables (structure and rows) into another database.
+    Transfer,
 }
 
 /// What the screen compares and what it found.
@@ -40,6 +47,13 @@ pub(super) struct CompareState {
     chosen: Vec<bool>,
     /// A comparison finished since what is compared last changed.
     finished: bool,
+    /// Transfer: the source tables, how each stands, and what happened.
+    plan: Vec<transfer::Planned>,
+    /// Per planned table: state ("new", "exists", "running", "done", "failed", "skipped")
+    /// and what to say about it.
+    moves: Vec<(&'static str, String)>,
+    log: Vec<String>,
+    moving: bool,
 }
 
 impl CompareState {
@@ -61,7 +75,7 @@ impl CompareState {
             return Vec::new();
         };
         match self.mode {
-            Mode::Schema => snap.schemas(),
+            Mode::Schema | Mode::Transfer => snap.schemas(),
             Mode::Data => snap
                 .tables
                 .iter()
@@ -95,7 +109,7 @@ impl CompareState {
         let other = self.part(!source);
         let wanted = match (self.mode, &other) {
             (Mode::Data, Some(t)) => Some(t.clone()),
-            (Mode::Schema, Some(s)) => Some(s.clone()),
+            (Mode::Schema | Mode::Transfer, Some(s)) => Some(s.clone()),
             _ => None,
         };
         let i = wanted
@@ -289,7 +303,11 @@ impl Controller {
                     };
                     if ready {
                         c.compare.borrow_mut().pending = false;
-                        c.compare_schemas(w);
+                        if c.compare.borrow().mode == Mode::Transfer {
+                            c.transfer_plan(w);
+                        } else {
+                            c.compare_schemas(w);
+                        }
                     } else {
                         if failed {
                             let mut s = c.compare.borrow_mut();
@@ -306,10 +324,13 @@ impl Controller {
     pub(super) fn compare_mode(&self, window: &AppWindow, mode: &str) {
         {
             let mut s = self.compare.borrow_mut();
-            s.mode = if mode == "data" {
-                Mode::Data
-            } else {
-                Mode::Schema
+            if s.moving {
+                return;
+            }
+            s.mode = match mode {
+                "data" => Mode::Data,
+                "transfer" => Mode::Transfer,
+                _ => Mode::Schema,
             };
             s.source_part = None;
             s.target_part = None;
@@ -335,6 +356,10 @@ impl Controller {
         s.fetched = (None, None);
         s.finished = false;
         s.pending = false;
+        s.plan.clear();
+        s.moves.clear();
+        s.log.clear();
+        s.moving = false;
     }
 
     pub(super) fn compare_side(&self, window: &AppWindow, source: bool, index: i32) {
@@ -399,7 +424,7 @@ impl Controller {
         let mode = self.compare.borrow().mode;
         match mode {
             // Both structures are read again, so a change made since shows.
-            Mode::Schema => {
+            Mode::Schema | Mode::Transfer => {
                 {
                     let mut s = self.compare.borrow_mut();
                     Self::compare_clear(&mut s);
@@ -624,13 +649,14 @@ impl Controller {
         let sides: Vec<SharedString> = s.sides.iter().map(label).collect();
         window.set_cmp_databases(ModelRc::new(VecModel::from(sides)));
         window.set_cmp_mode(
-            if s.mode == Mode::Data {
-                "data"
-            } else {
-                "schema"
+            match s.mode {
+                Mode::Data => "data",
+                Mode::Schema => "schema",
+                Mode::Transfer => "transfer",
             }
             .into(),
         );
+        window.set_cmp_moving(s.moving);
         let index = |i: Option<usize>| i.and_then(|i| i32::try_from(i).ok()).unwrap_or(-1);
         let place = |source: bool| {
             let parts = s.parts(source);
@@ -680,6 +706,19 @@ impl Controller {
         window.set_cmp_key(s.key.as_str().into());
 
         let rows: Vec<CompareRow> = match &s.data {
+            None if s.mode == Mode::Transfer => s
+                .plan
+                .iter()
+                .zip(&s.moves)
+                .zip(&s.chosen)
+                .map(|((p, (state, detail)), on)| CompareRow {
+                    change: (*state).into(),
+                    kind: "table".into(),
+                    object: p.name.as_str().into(),
+                    detail: detail.as_str().into(),
+                    on: *on,
+                })
+                .collect(),
             Some((diff, _)) => diff
                 .rows
                 .iter()
@@ -748,8 +787,23 @@ impl Controller {
                 summary.push(format!("not compared: {}", d.skipped.join(", ")));
             }
         }
+        if s.mode == Mode::Transfer {
+            let new = s.plan.iter().filter(|p| !p.exists).count();
+            summary = vec![
+                format!("{} tables", s.plan.len()),
+                format!("{new} not in the target yet"),
+                format!("{} already there", s.plan.len() - new),
+            ];
+        }
         window.set_cmp_summary(summary.join(" · ").into());
-        window.set_cmp_script(s.script().join("\n").into());
+        window.set_cmp_script(
+            if s.mode == Mode::Transfer {
+                s.log.join("\n")
+            } else {
+                s.script().join("\n")
+            }
+            .into(),
+        );
         window.set_cmp_rows(ModelRc::new(VecModel::from(rows)));
         window.set_cmp_error(s.error.clone().unwrap_or_default().into());
         window.set_cmp_state(
@@ -763,6 +817,506 @@ impl Controller {
                 ""
             }
             .into(),
+        );
+    }
+
+    // ── Transfer ────────────────────────────────────────────────────────────
+
+    /// Both structures are in: list the source tables and how each stands in the target.
+    fn transfer_plan(&self, window: &AppWindow) {
+        {
+            let mut s = self.compare.borrow_mut();
+            Self::compare_clear(&mut s);
+            let plan = match (s.snap(true), s.part(true), s.snap(false), s.part(false)) {
+                (Some(a), Some(from), Some(b), Some(to)) => Some(transfer::plan(a, &from, b, &to)),
+                _ => None,
+            };
+            match plan {
+                Some(plan) => {
+                    s.moves = plan
+                        .iter()
+                        .map(|p| match (p.exists, p.key.is_empty()) {
+                            (false, _) => (
+                                "new",
+                                "created in the target, then every row copied".to_owned(),
+                            ),
+                            (true, false) => (
+                                "exists",
+                                format!(
+                                    "rows whose {} the target lacks are added",
+                                    p.key.join(", ")
+                                ),
+                            ),
+                            (true, true) => (
+                                "exists",
+                                "no primary key: copied only if the target table is empty"
+                                    .to_owned(),
+                            ),
+                        })
+                        .collect();
+                    s.chosen = vec![true; plan.len()];
+                    s.plan = plan;
+                    s.finished = true;
+                },
+                None => s.error = Some("Both sides need a database and a schema.".to_owned()),
+            }
+        }
+        self.compare_publish(window);
+    }
+
+    /// Transfer, asked from the screen: a production target is confirmed first.
+    pub(super) fn transfer_start(&self, window: &AppWindow) {
+        let (target, count, schema) = {
+            let s = self.compare.borrow();
+            (
+                s.side(false).cloned(),
+                s.chosen.iter().filter(|on| **on).count(),
+                s.part(false).unwrap_or_default(),
+            )
+        };
+        let Some((server, database)) = target else {
+            return;
+        };
+        if count == 0 {
+            return;
+        }
+        let production = self
+            .store
+            .borrow()
+            .get(server)
+            .is_some_and(|p| p.environment == Environment::Prod);
+        if production {
+            self.ask(
+                window,
+                Pending::Transfer,
+                "Copy into a production database?",
+                &[format!(
+                    "{count} table{} into {database}.{schema}: missing tables are created and rows added",
+                    if count == 1 { "" } else { "s" }
+                )],
+                "Copy to production",
+            );
+            return;
+        }
+        self.transfer_confirmed(window);
+    }
+
+    /// Create the missing tables in one transaction, then copy the rows table by table.
+    pub(super) fn transfer_confirmed(&self, window: &AppWindow) {
+        let (run, script, queue, target) = {
+            let mut guard = self.compare.borrow_mut();
+            let s = &mut *guard;
+            let (Some(src), Some(from), Some(dst), Some(to), Some(side)) = (
+                s.snap(true),
+                s.part(true),
+                s.snap(false),
+                s.part(false),
+                s.side(false).cloned(),
+            ) else {
+                return;
+            };
+            let chosen: Vec<transfer::Planned> = s
+                .plan
+                .iter()
+                .zip(&s.chosen)
+                .filter(|(_, on)| **on)
+                .map(|(p, _)| p.clone())
+                .collect();
+            let new: Vec<String> = chosen
+                .iter()
+                .filter(|p| !p.exists)
+                .map(|p| p.name.clone())
+                .collect();
+            let script = transfer::create_script(src, &from, dst, &to, &new);
+            let queue = transfer::order(&chosen);
+            s.run += 1;
+            s.moving = true;
+            s.log = vec![format!(
+                "Copying {} table{} from {from} into {}.{to}",
+                queue.len(),
+                if queue.len() == 1 { "" } else { "s" },
+                side.1
+            )];
+            for (p, m) in s.plan.iter().zip(s.moves.iter_mut()) {
+                if queue.iter().any(|q| q.name == p.name) {
+                    *m = ("running", "waiting".to_owned());
+                }
+            }
+            (s.run, script, queue, self.target_for(side.0, &side.1))
+        };
+        self.compare_publish(window);
+        let Some(target) = target else {
+            return;
+        };
+        if script.is_empty() {
+            self.transfer_copy(window, run, queue, 0, 0);
+            return;
+        }
+        let count = script
+            .iter()
+            .filter(|s| s.starts_with("CREATE TABLE"))
+            .count();
+        let mut statements = vec!["BEGIN".to_owned()];
+        statements.extend(script);
+        statements.push("COMMIT".to_owned());
+        let weak = window.as_weak();
+        let rollback = target.clone();
+        self.backend.run(
+            target,
+            statements,
+            Box::new(move |result| {
+                on_ui(&weak, move |c, w| {
+                    if c.compare.borrow().run != run {
+                        return;
+                    }
+                    let failure = match &result {
+                        Err(e) => Some(e.clone()),
+                        Ok(report) => report.failure().map(|f| match &f.outcome {
+                            StatementOutcome::Failed { message, .. } => {
+                                format!("{message} (in: {})", first_line(&f.sql))
+                            },
+                            StatementOutcome::Done { .. } => String::new(),
+                        }),
+                    };
+                    if let Some(message) = failure {
+                        c.backend
+                            .run(rollback, vec!["ROLLBACK".to_owned()], Box::new(|_| {}));
+                        {
+                            let mut s = c.compare.borrow_mut();
+                            s.moving = false;
+                            s.log.push(format!(
+                                "Creating the tables failed, nothing was copied: {message}"
+                            ));
+                            for m in &mut s.moves {
+                                if m.0 == "running" {
+                                    *m = (
+                                        "failed",
+                                        "not copied: the tables could not be created".to_owned(),
+                                    );
+                                }
+                            }
+                        }
+                        c.compare_publish(w);
+                        return;
+                    }
+                    c.compare.borrow_mut().log.push(format!(
+                        "Created {count} table{} with their keys, indexes and foreign keys",
+                        if count == 1 { "" } else { "s" }
+                    ));
+                    c.transfer_after_create(w);
+                    c.transfer_copy(w, run, queue, 0, 0);
+                });
+            }),
+        );
+    }
+
+    /// The target's structure changed: its navigator catalog is read again when shown.
+    fn transfer_after_create(&self, window: &AppWindow) {
+        let side = self.compare.borrow().side(false).cloned();
+        if let Some((server, database)) = side {
+            self.tree.borrow_mut().forget_catalog(server, &database);
+            self.publish(window);
+        }
+    }
+
+    fn transfer_mark(&self, name: &str, state: &'static str, detail: String) {
+        let mut guard = self.compare.borrow_mut();
+        let s = &mut *guard;
+        if let Some(i) = s.plan.iter().position(|p| p.name == name)
+            && let Some(m) = s.moves.get_mut(i)
+        {
+            *m = (state, detail);
+        }
+    }
+
+    /// Copy the rows of `queue[i]`, then go on with the next table.
+    fn transfer_copy(
+        &self,
+        window: &AppWindow,
+        run: u64,
+        queue: Vec<transfer::Planned>,
+        i: usize,
+        copied: usize,
+    ) {
+        let Some(table) = queue.get(i).cloned() else {
+            {
+                let mut s = self.compare.borrow_mut();
+                s.moving = false;
+                let failed = s.moves.iter().filter(|m| m.0 == "failed").count();
+                s.log.push(format!(
+                    "Done: {} row{} copied{}",
+                    group_thousands(copied),
+                    if copied == 1 { "" } else { "s" },
+                    if failed > 0 {
+                        format!(
+                            ", {failed} table{} failed",
+                            if failed == 1 { "" } else { "s" }
+                        )
+                    } else {
+                        String::new()
+                    }
+                ));
+            }
+            self.compare_publish(window);
+            self.toast(window, "Transfer finished", false);
+            return;
+        };
+        let (sides, from, to) = {
+            let s = self.compare.borrow();
+            let sides = s.side(true).cloned().zip(s.side(false).cloned());
+            (
+                sides,
+                s.part(true).unwrap_or_default(),
+                s.part(false).unwrap_or_default(),
+            )
+        };
+        let Some(((ss, sd), (ts, td))) = sides else {
+            return;
+        };
+        let (Some(source), Some(target)) = (self.target_for(ss, &sd), self.target_for(ts, &td))
+        else {
+            return;
+        };
+        self.transfer_mark(&table.name, "running", "reading the rows".to_owned());
+        self.compare_publish(window);
+        let from_table = format!("{}.{}", quote_ident(&from), quote_ident(&table.name));
+        let to_table = format!("{}.{}", quote_ident(&to), quote_ident(&table.name));
+        let weak = window.as_weak();
+        self.backend.fetch_rows(
+            source,
+            format!("SELECT * FROM {from_table}"),
+            // One more than the limit, to tell a table of exactly that size from a bigger one.
+            TRANSFER_ROWS + 1,
+            Box::new(move |result| {
+                on_ui(&weak, move |c, w| {
+                    if c.compare.borrow().run != run {
+                        return;
+                    }
+                    let rows = match result {
+                        Ok(rows) => rows,
+                        Err(e) => {
+                            c.transfer_mark(&table.name, "failed", format!("reading failed: {e}"));
+                            c.transfer_copy(w, run, queue, i + 1, copied);
+                            return;
+                        },
+                    };
+                    // What the target holds already: its keys, or (with no key) whether it
+                    // has any row at all.
+                    let probe = if !table.exists {
+                        None
+                    } else if table.key.is_empty() {
+                        Some(format!("SELECT * FROM {to_table} LIMIT 1"))
+                    } else {
+                        Some(format!(
+                            "SELECT {} FROM {to_table}",
+                            table.key.iter().map(|k| quote_ident(k)).collect::<Vec<_>>().join(", ")
+                        ))
+                    };
+                    match probe {
+                        None => c.transfer_write(w, run, queue, i, copied, rows, &HashSet::new()),
+                        Some(sql) => {
+                            let weak = w.as_weak();
+                            c.backend.fetch_rows(
+                                target,
+                                sql,
+                                usize::MAX,
+                                Box::new(move |there| {
+                                    on_ui(&weak, move |c, w| {
+                                        if c.compare.borrow().run != run {
+                                            return;
+                                        }
+                                        match there {
+                                            Err(e) => {
+                                                c.transfer_mark(
+                                                    &table.name,
+                                                    "failed",
+                                                    format!("reading the target failed: {e}"),
+                                                );
+                                                c.transfer_copy(w, run, queue, i + 1, copied);
+                                            },
+                                            Ok(there) if table.key.is_empty() => {
+                                                if there.rows.is_empty() {
+                                                    c.transfer_write(w, run, queue, i, copied, rows, &HashSet::new());
+                                                } else {
+                                                    c.transfer_mark(
+                                                        &table.name,
+                                                        "skipped",
+                                                        "skipped: no primary key and the target table has rows".to_owned(),
+                                                    );
+                                                    c.transfer_copy(w, run, queue, i + 1, copied);
+                                                }
+                                            },
+                                            Ok(there) => {
+                                                let have = transfer::keys_of(&there.columns, &there.rows, &table.key);
+                                                c.transfer_write(w, run, queue, i, copied, rows, &have);
+                                            },
+                                        }
+                                    });
+                                }),
+                            );
+                        },
+                    }
+                });
+            }),
+        );
+    }
+
+    /// Insert the rows the target lacks, in one transaction, then the next table.
+    #[allow(clippy::too_many_arguments)]
+    fn transfer_write(
+        &self,
+        window: &AppWindow,
+        run: u64,
+        queue: Vec<transfer::Planned>,
+        i: usize,
+        copied: usize,
+        rows: ResultSet,
+        have: &HashSet<Vec<Option<String>>>,
+    ) {
+        let Some(table) = queue.get(i).cloned() else {
+            return;
+        };
+        let to = self.compare.borrow().part(false).unwrap_or_default();
+        let to_table = format!("{}.{}", quote_ident(&to), quote_ident(&table.name));
+        let mut rows = rows;
+        let capped = rows.rows.len() > TRANSFER_ROWS;
+        rows.rows.truncate(TRANSFER_ROWS);
+        // Into a table that was already there, only the columns both sides have, by name.
+        let shared: Option<Vec<String>> = table.exists.then(|| {
+            let s = self.compare.borrow();
+            s.snap(false)
+                .and_then(|snap| {
+                    snap.tables
+                        .iter()
+                        .find(|t| t.schema == to && t.name == table.name)
+                })
+                .map(|t| {
+                    rows.columns
+                        .iter()
+                        .filter(|c| t.columns.iter().any(|x| x.name == **c))
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default()
+        });
+        let (columns, data) = match &shared {
+            Some(cols) if cols.len() < rows.columns.len() => {
+                let at: Vec<usize> = cols
+                    .iter()
+                    .filter_map(|c| rows.columns.iter().position(|x| x == c))
+                    .collect();
+                let data: Vec<Vec<Option<String>>> = rows
+                    .rows
+                    .iter()
+                    .map(|r| at.iter().map(|i| r.get(*i).cloned().flatten()).collect())
+                    .collect();
+                (cols.clone(), data)
+            },
+            _ => (rows.columns.clone(), rows.rows.clone()),
+        };
+        if columns.is_empty() {
+            self.transfer_mark(
+                &table.name,
+                "skipped",
+                "skipped: the target table has none of its columns".to_owned(),
+            );
+            self.transfer_copy(window, run, queue, i + 1, copied);
+            return;
+        }
+        let left_out = rows.columns.len() - columns.len();
+        let (statements, n) = transfer::inserts(&to_table, &columns, &data, &table.key, have);
+        if n == 0 {
+            self.transfer_mark(
+                &table.name,
+                "same",
+                "nothing to add: the target has every row".to_owned(),
+            );
+            self.transfer_copy(window, run, queue, i + 1, copied);
+            return;
+        }
+        let Some(target) = self
+            .compare
+            .borrow()
+            .side(false)
+            .cloned()
+            .and_then(|(s, d)| self.target_for(s, &d))
+        else {
+            return;
+        };
+        self.transfer_mark(
+            &table.name,
+            "running",
+            format!("adding {} rows", group_thousands(n)),
+        );
+        self.compare_publish(window);
+        let mut script = vec!["BEGIN".to_owned()];
+        script.extend(statements);
+        script.push("COMMIT".to_owned());
+        let rollback = target.clone();
+        let weak = window.as_weak();
+        self.backend.run(
+            target,
+            script,
+            Box::new(move |result| {
+                on_ui(&weak, move |c, w| {
+                    if c.compare.borrow().run != run {
+                        return;
+                    }
+                    let failure = match &result {
+                        Err(e) => Some(e.clone()),
+                        Ok(report) => report.failure().map(|f| match &f.outcome {
+                            StatementOutcome::Failed { message, .. } => message.clone(),
+                            StatementOutcome::Done { .. } => String::new(),
+                        }),
+                    };
+                    let copied = match failure {
+                        Some(message) => {
+                            c.backend
+                                .run(rollback, vec!["ROLLBACK".to_owned()], Box::new(|_| {}));
+                            c.transfer_mark(
+                                &table.name,
+                                "failed",
+                                format!("no rows added: {message}"),
+                            );
+                            c.compare
+                                .borrow_mut()
+                                .log
+                                .push(format!("{}: failed, {message}", table.name));
+                            copied
+                        },
+                        None => {
+                            let note = format!(
+                                "{} row{} added{}{}",
+                                group_thousands(n),
+                                if n == 1 { "" } else { "s" },
+                                if left_out > 0 {
+                                    format!(
+                                        "; {left_out} column{} the target lacks left out",
+                                        if left_out == 1 { "" } else { "s" }
+                                    )
+                                } else {
+                                    String::new()
+                                },
+                                if capped {
+                                    format!(
+                                        " (the first {}; the source has more)",
+                                        group_thousands(TRANSFER_ROWS)
+                                    )
+                                } else {
+                                    String::new()
+                                }
+                            );
+                            c.compare
+                                .borrow_mut()
+                                .log
+                                .push(format!("{}: {note}", table.name));
+                            c.transfer_mark(&table.name, "done", note);
+                            copied + n
+                        },
+                    };
+                    c.transfer_copy(w, run, queue, i + 1, copied);
+                });
+            }),
         );
     }
 }

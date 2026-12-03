@@ -66,8 +66,10 @@ pub struct Settings {
     /// CSV export starts with a header row.
     #[serde(default = "yes")]
     pub csv_header: bool,
-    /// Navigator: list `information_schema`.
-    #[serde(default = "yes")]
+    /// Navigator: list `information_schema`. Off by default: NusaDB's information_schema
+    /// holds catalog views only, which the navigator does not list, so it showed as empty.
+    /// (A new key, so the old default of `show_system: true` no longer applies.)
+    #[serde(default, rename = "show_system_schemas")]
     pub show_system: bool,
     /// Navigator: column types beside column names.
     #[serde(default = "yes")]
@@ -142,7 +144,7 @@ impl Default for Settings {
             striped: true,
             csv_separator: default_separator(),
             csv_header: true,
-            show_system: true,
+            show_system: false,
             column_types: true,
             count_rows: false,
             auto_commit: true,
@@ -193,7 +195,11 @@ impl Settings {
         if !self.editor_share.is_finite() {
             self.editor_share = default_editor_share();
         }
-        self.editor_share = self.editor_share.clamp(0.12, 0.85);
+        // A split dragged shut stays shut for the session only: Studio opens with both
+        // the editor and the results in view.
+        if !(0.1..=0.9).contains(&self.editor_share) {
+            self.editor_share = default_editor_share();
+        }
         if !matches!(self.theme.as_str(), "light" | "dark" | "system") {
             self.theme = if self.dark { "dark" } else { "light" }.to_owned();
         }

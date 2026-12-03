@@ -188,11 +188,12 @@ fn columns(kind: ObjectKind, info: &ObjectInfo) -> Page {
         &[
             ("#", 36),
             ("Name", 170),
-            ("Type", 150),
-            ("Null", 100),
+            // Room for "timestamp with time zone" and "double precision" on one line.
+            ("Type", 200),
+            ("Null", 90),
             ("Default", 170),
-            ("Key", 200),
-            ("Comment", 260),
+            ("Key", 170),
+            ("Comment", 220),
         ],
         rows,
         "No columns.",

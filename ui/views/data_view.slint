@@ -1,6 +1,7 @@
 import { Select } from "../components/select.slint";
 import { ProfileView } from "profile_view.slint";
 import { VectorView } from "vector_view.slint";
+import { SearchView } from "search_view.slint";
 import { ProfileStore, VectorStore, SelectionStore } from "../stores.slint";
 import { Theme, Metrics, CellPreview } from "../theme.slint";
 import { GridColumn, GridRow, DetailTab, DetailSection } from "../models.slint";
@@ -14,6 +15,14 @@ import { Keys } from "../keys.slint";
 // Browse one table or view: a page of rows at a time, narrowed by a WHERE clause the user
 // types, with the total count so paging knows where it is.
 export component DataView inherits Rectangle {
+    // A narrow window shows the less used toolbar buttons as icons, so the bar still fits.
+    property <bool> compact-bar: root.width < 1100px;
+
+    in property <[int]> column-order;
+    callback column-moved(int, int);
+    callback grid-find(string, string);
+    in property <string> grid-find-status;
+    in property <int> grid-reveal-request;
     // "public.customers", or empty when nothing is open.
     in property <string> object-label;
     // "table" | "view"
@@ -28,6 +37,19 @@ export component DataView inherits Rectangle {
     in property <bool> can-prev;
     in property <bool> can-next;
     in property <bool> loading;
+    // Auto-refresh choice: 0 off, then 5, 10, 30, 60 seconds.
+    in-out property <int> auto-refresh: 0;
+    property <duration> refresh-every: root.auto-refresh == 1 ? 5s : root.auto-refresh == 2 ? 10s : root.auto-refresh == 3 ? 30s : 60s;
+
+    Timer {
+        interval: root.refresh-every;
+        running: root.auto-refresh > 0 && root.tab == "data";
+        triggered => {
+            if (!root.loading && root.pending == 0) {
+                root.reload();
+            }
+        }
+    }
     in property <string> error;
     in-out property <string> filter;
     in property <[bool]> fk-columns;
@@ -95,6 +117,9 @@ export component DataView inherits Rectangle {
     callback pick-tab(string);
     callback copy-code(string);
     callback open-code(string);
+    // On the structure tabs: open the table designer, or read the details again.
+    callback edit-structure();
+    callback refresh-details();
 
     background: Theme.background;
     min-width: 0px;
@@ -105,6 +130,16 @@ export component DataView inherits Rectangle {
         alignment: center;
         spacing: Metrics.s2;
         padding: Metrics.s5;
+
+        HorizontalLayout {
+            alignment: center;
+
+            Icon {
+                name: "table";
+                size: 28px;
+                tint: Theme.muted-fg;
+            }
+        }
 
         Text {
             text: "No table open";
@@ -174,6 +209,32 @@ export component DataView inherits Rectangle {
                     horizontal-stretch: 1;
                 }
 
+                if root.tab != "data" && root.tab != "profile" && root.object-kind == "table": VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+
+                    AppButton {
+                        label: "Edit structure";
+                        icon: "pencil";
+                        variant: "ghost";
+                        tooltip: "Change columns, keys and indexes in the table designer (F4)";
+                        clicked => { root.edit-structure(); }
+                    }
+                }
+
+                if root.tab != "data" && root.tab != "profile": VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+
+                    AppButton {
+                        label: "Refresh";
+                        icon: "refresh";
+                        variant: "ghost";
+                        tooltip: "Read the details from the server again";
+                        clicked => { root.refresh-details(); }
+                    }
+                }
+
                 if root.tab == "data" && root.editable: VerticalLayout {
                     alignment: center;
                     horizontal-stretch: 0;
@@ -240,7 +301,7 @@ export component DataView inherits Rectangle {
                     horizontal-stretch: 0;
 
                     AppButton {
-                        label: "Similar rows";
+                        label: root.compact-bar ? "" : "Similar rows";
                         icon: "search";
                         tooltip: "Nearest neighbours of the selected row's vector";
                         variant: "ghost";
@@ -274,7 +335,7 @@ export component DataView inherits Rectangle {
 
                     AppButton {
                         icon: "download";
-                        tooltip: "Export every matching row to CSV or JSON…";
+                        tooltip: "Export every matching row: CSV, Excel, JSON, SQL, Parquet…";
                         variant: "ghost";
                         size: "sm";
                         enabled: !root.loading;
@@ -289,8 +350,9 @@ export component DataView inherits Rectangle {
                     horizontal-stretch: 0;
 
                     AppButton {
-                        label: "Open in Query";
+                        label: root.compact-bar ? "" : "Open in Query";
                         icon: "open";
+                        tooltip: root.compact-bar ? "Open in Query" : "";
                         variant: "ghost";
                         size: "sm";
                         clicked => {
@@ -305,12 +367,30 @@ export component DataView inherits Rectangle {
 
                     AppButton {
                         icon: "refresh";
-                        label: "Reload";
+                        label: root.compact-bar ? "" : "Reload";
+                        tooltip: root.compact-bar ? "Reload" : "";
                         variant: "ghost";
                         size: "sm";
                         enabled: !root.loading;
                         clicked => {
                             root.reload();
+                        }
+                    }
+                }
+
+                // Auto-refresh: reads the rows again on a timer, never over
+                // unsaved edits.
+                if root.tab == "data": VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+
+                    Select {
+                        width: 118px;
+                        height: 26px;
+                        options: ["Auto: off", "Every 5 s", "Every 10 s", "Every 30 s", "Every 60 s"];
+                        selected: root.auto-refresh;
+                        picked(i) => {
+                            root.auto-refresh = i;
                         }
                     }
                 }
@@ -325,9 +405,17 @@ export component DataView inherits Rectangle {
             alignment: start;
 
             for t in root.tabs: Rectangle {
-                width: tab-text.preferred-width + 24px;
+                // Sized by the bold label, so picking a tab does not move the others.
+                width: tab-sizer.preferred-width + 24px;
 
-                tab-text := Text {
+                tab-sizer := Text {
+                    visible: false;
+                    text: t.label;
+                    font-size: Metrics.text-sm;
+                    font-weight: 600;
+                }
+
+                Text {
                     text: t.label;
                     color: root.tab == t.id ? Theme.foreground : Theme.muted-fg;
                     font-size: Metrics.text-sm;
@@ -425,7 +513,11 @@ export component DataView inherits Rectangle {
             }
         }
 
-        if root.tab != "data" && root.tab != "profile" && root.tab != "vectors": ObjectDetail {
+        if root.tab == "search": SearchView {
+            vertical-stretch: 1;
+        }
+
+        if root.tab != "data" && root.tab != "profile" && root.tab != "vectors" && root.tab != "search": ObjectDetail {
             vertical-stretch: 1;
             section: root.section;
             copy-code(code) => {
@@ -559,7 +651,9 @@ export component DataView inherits Rectangle {
                     vertical-alignment: center;
                     horizontal-alignment: right;
                     horizontal-stretch: 0;
-                    min-width: 140px;
+                    // Room for "200,001 to 200,200 of 2,000,000", so paging does not shift the
+                    // filter box.
+                    min-width: 220px;
                 }
 
                 AppButton {
@@ -630,6 +724,11 @@ export component DataView inherits Rectangle {
             has-hidden: root.has-hidden;
             anchor-row <=> root.anchor-row;
             anchor-col <=> root.anchor-col;
+            find(text, mode) => {
+                root.grid-find(text, mode);
+            }
+            find-status: root.grid-find-status;
+            reveal-request: root.grid-reveal-request;
             action(name, r1, c1, r2, c2) => {
                 root.grid-action(name, r1, c1, r2, c2);
             }
@@ -641,6 +740,10 @@ export component DataView inherits Rectangle {
             }
             column-resized(c, w) => {
                 root.column-resized(c, w);
+            }
+            order: root.column-order;
+            column-moved(c, p) => {
+                root.column-moved(c, p);
             }
             column-fit(c) => {
                 root.column-fit(c);

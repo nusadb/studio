@@ -1,0 +1,219 @@
+import { Theme, Metrics } from "../theme.slint";
+import { GridColumn, GridRow } from "../models.slint";
+import { Select, Pill } from "../components/select.slint";
+import { AppButton } from "../components/app_button.slint";
+import { TextField } from "../components/text_field.slint";
+import { ResultGrid } from "../components/result_grid.slint";
+import { Icon } from "../components/icon.slint";
+import { SearchStore } from "../stores.slint";
+
+component Label inherits Text {
+    color: Theme.muted-fg;
+    font-size: Metrics.text-sm;
+    vertical-alignment: center;
+    horizontal-stretch: 0;
+}
+
+// Full-text search over the open table's text columns: the matches, best first, with their
+// rank. NusaDB has no full-text index, so each search reads the rows it is narrowed to.
+export component SearchView inherits Rectangle {
+    background: Theme.background;
+    min-height: 0px;
+
+    VerticalLayout {
+        Rectangle {
+            background: Theme.card;
+
+            VerticalLayout {
+                padding: Metrics.s3;
+                spacing: Metrics.s2;
+
+                // ── Columns ──────────────────────────────────────────────────────
+                HorizontalLayout {
+                    spacing: Metrics.s2;
+
+                    Label {
+                        text: "Search in";
+                        min-width: 64px;
+                    }
+
+                    for col[i] in SearchStore.columns: VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+
+                        Pill {
+                            label: col;
+                            on: SearchStore.chosen[i];
+                            picked => {
+                                SearchStore.toggle(i);
+                            }
+                        }
+                    }
+
+                    Rectangle { }
+                }
+
+                // ── What to look for ─────────────────────────────────────────────
+                HorizontalLayout {
+                    spacing: Metrics.s2;
+
+                    Label {
+                        text: "Find";
+                        min-width: 64px;
+                    }
+
+                    TextField {
+                        horizontal-stretch: 1;
+                        text <=> SearchStore.query;
+                        placeholder: SearchStore.mode == 2 ? "e.g. kopi & (sangrai | seduh) & !teh"
+                            : SearchStore.mode == 1 ? "e.g. suhu air" : "e.g. kopi sangrai";
+                        accepted => {
+                            SearchStore.search();
+                        }
+                    }
+
+                    Select {
+                        width: 150px;
+                        options: ["Every word", "Exact phrase", "Operators & | !"];
+                        selected: SearchStore.mode;
+                        picked(i) => {
+                            SearchStore.mode = i;
+                        }
+                    }
+
+                    Select {
+                        width: 120px;
+                        options: ["simple", "english", "indonesian"];
+                        selected: SearchStore.config;
+                        mono: true;
+                        picked(i) => {
+                            SearchStore.config = i;
+                        }
+                    }
+
+                    AppButton {
+                        label: SearchStore.busy ? "Searching…" : "Search";
+                        icon: "search";
+                        enabled: !SearchStore.busy;
+                        clicked => {
+                            SearchStore.search();
+                        }
+                    }
+                }
+
+                // ── Narrowing ────────────────────────────────────────────────────
+                HorizontalLayout {
+                    spacing: Metrics.s2;
+
+                    Label {
+                        text: "Where";
+                        min-width: 64px;
+                    }
+
+                    TextField {
+                        horizontal-stretch: 1;
+                        mono: true;
+                        text <=> SearchStore.filter;
+                        placeholder: "optional, e.g. topic = 'Kopi'";
+                        accepted => {
+                            SearchStore.search();
+                        }
+                    }
+
+                    Label { text: "Limit"; }
+
+                    TextField {
+                        width: 64px;
+                        mono: true;
+                        text <=> SearchStore.limit;
+                        accepted => {
+                            SearchStore.search();
+                        }
+                    }
+
+                    AppButton {
+                        label: "Open in Query";
+                        icon: "open";
+                        variant: "ghost";
+                        enabled: SearchStore.has-sql;
+                        tooltip: "The search as SQL, in a new Query tab";
+                        clicked => {
+                            SearchStore.open-sql();
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
+                y: parent.height - 1px;
+                height: 1px;
+                background: Theme.border;
+            }
+        }
+
+        // ── Status ───────────────────────────────────────────────────────────────
+        Rectangle {
+            height: 30px;
+
+            HorizontalLayout {
+                padding-left: Metrics.s3;
+                padding-right: Metrics.s3;
+                spacing: Metrics.s2;
+
+                if SearchStore.error != "": VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+
+                    Icon {
+                        name: "error";
+                        tint: Theme.destructive;
+                        size: 12px;
+                    }
+                }
+
+                Text {
+                    min-width: 0px;
+                    horizontal-stretch: 1;
+                    text: SearchStore.error != "" ? SearchStore.error
+                        : SearchStore.summary != "" ? SearchStore.summary
+                        : "Ranked with ts_rank. NusaDB has no full-text index, so a search reads every row the Where leaves.";
+                    color: SearchStore.error != "" ? Theme.destructive : Theme.muted-fg;
+                    font-size: Metrics.text-sm;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+
+            Rectangle {
+                y: parent.height - 1px;
+                height: 1px;
+                background: Theme.border;
+            }
+        }
+
+        // ── Matches ──────────────────────────────────────────────────────────────
+        if SearchStore.result-columns.length > 0: ResultGrid {
+            vertical-stretch: 1;
+            columns: SearchStore.result-columns;
+            columns-width: SearchStore.result-width;
+            rows: SearchStore.result-rows;
+            editable: false;
+            sortable: false;
+            action(what, r1, c1, r2, c2) => {
+                if (what == "copy" || what == "copy-headers") {
+                    SearchStore.copy-cells(r1, c1, r2, c2, what == "copy-headers");
+                }
+            }
+        }
+
+        if SearchStore.result-columns.length == 0: Rectangle {
+            vertical-stretch: 1;
+
+            Text {
+                text: SearchStore.busy ? "Searching…" : "Matches show here, best first.";
+                color: Theme.muted-fg;
+                font-size: Metrics.text-sm;
+            }
+        }
+    }
+}

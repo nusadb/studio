@@ -58,10 +58,20 @@ pub fn object_ddl(kind: ObjectKind, schema: &str, name: &str, info: &ObjectInfo)
                     .map(|(_, v)| v.clone())
                     .unwrap_or_default()
             };
+            let params = get("Parameters");
+            // NusaDB lists parameter names without their types; say so rather than hand out a
+            // statement that fails on its first line.
+            let untyped = params
+                .split(',')
+                .any(|p| !p.trim().is_empty() && !p.trim().contains(' '));
+            let note = if untyped {
+                "-- NusaDB reports the parameter names only: add each one's type before running.\n"
+            } else {
+                ""
+            };
             match &info.definition {
                 Some(body) => format!(
-                    "CREATE OR REPLACE FUNCTION {qualified}({})\nRETURNS {}\nLANGUAGE {}\nAS $$\n{body}\n$$;\n",
-                    get("Parameters"),
+                    "{note}CREATE OR REPLACE FUNCTION {qualified}({params})\nRETURNS {}\nLANGUAGE {}\nAS $$\n{body}\n$$;\n",
                     get("Returns"),
                     get("Language"),
                 ),
@@ -329,5 +339,25 @@ mod tests {
             !ddl.contains("INDEX \"orders_pkey\""),
             "the key's own index is not restated"
         );
+    }
+
+    #[test]
+    fn a_function_without_parameter_types_says_so() {
+        let mut info = ObjectInfo {
+            definition: Some("SELECT x + 1".into()),
+            ..ObjectInfo::default()
+        };
+        info.details = vec![
+            ("Returns".into(), "integer".into()),
+            ("Language".into(), "sql".into()),
+            ("Parameters".into(), "x".into()),
+        ];
+        let ddl = object_ddl(ObjectKind::Function, "public", "inc", &info);
+        assert!(ddl.starts_with("-- NusaDB reports the parameter names only"));
+        assert!(ddl.contains("FUNCTION \"public\".\"inc\"(x)\nRETURNS integer\nLANGUAGE sql"));
+
+        info.details[2].1 = "x integer".into();
+        let typed = object_ddl(ObjectKind::Function, "public", "inc", &info);
+        assert!(typed.starts_with("CREATE OR REPLACE FUNCTION"));
     }
 }

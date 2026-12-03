@@ -27,6 +27,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod activity;
 mod backend;
 mod binary;
 mod chart;
@@ -37,9 +38,12 @@ mod ddl;
 mod designer;
 mod detail;
 mod driver;
+mod editing;
 mod edits;
 mod erd;
 mod export;
+mod fts;
+mod generate;
 mod import;
 mod keychain;
 mod metrics;
@@ -50,6 +54,7 @@ mod pivot;
 mod prefs;
 mod probe;
 mod profile;
+mod progress;
 mod result_source;
 mod risk;
 mod security;
@@ -62,6 +67,7 @@ mod sql_highlight;
 mod sql_split;
 mod stats;
 mod store;
+mod transfer;
 mod tree;
 mod tunnel;
 mod ui;

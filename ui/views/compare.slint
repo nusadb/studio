@@ -13,13 +13,20 @@ component Segment inherits Rectangle {
     callback picked();
 
     height: 26px;
-    width: seg-text.preferred-width + 24px;
+    width: seg-sizer.preferred-width + 24px;
     border-radius: Metrics.radius;
     background: root.on ? Theme.card : touch.has-hover ? Theme.muted : Colors.transparent;
     border-width: root.on ? 1px : 0px;
     border-color: Theme.border;
 
-    seg-text := Text {
+    seg-sizer := Text {
+        visible: false;
+        text: root.label;
+        font-size: Metrics.text-sm;
+        font-weight: 600;
+    }
+
+    Text {
         text: root.label;
         color: root.on ? Theme.foreground : Theme.muted-fg;
         font-size: Metrics.text-sm;
@@ -119,6 +126,9 @@ export component CompareView inherits Rectangle {
     callback toggle-all(bool);
     callback open-script();
     callback copy-script();
+    // Transfer: copy the chosen tables; true while it runs.
+    callback transfer();
+    in property <bool> moving;
 
     background: Theme.background;
     min-width: 0px;
@@ -182,6 +192,12 @@ export component CompareView inherits Rectangle {
                                 on: root.mode == "data";
                                 picked => { root.pick-mode("data"); }
                             }
+
+                            Segment {
+                                label: "Transfer";
+                                on: root.mode == "transfer";
+                                picked => { root.pick-mode("transfer"); }
+                            }
                         }
                     }
                 }
@@ -211,7 +227,7 @@ export component CompareView inherits Rectangle {
                         caption: "SOURCE";
                         databases: root.databases;
                         database: root.source;
-                        part-caption: root.mode == "schema" ? "Schema" : "Table";
+                        part-caption: root.mode == "data" ? "Table" : "Schema";
                         parts: root.source-parts;
                         part: root.source-part;
                         loading: root.source-loading;
@@ -233,10 +249,10 @@ export component CompareView inherits Rectangle {
                     }
 
                     Side {
-                        caption: "TARGET (the script changes this one)";
+                        caption: root.mode == "transfer" ? "TARGET (tables and rows are added here)" : "TARGET (the script changes this one)";
                         databases: root.databases;
                         database: root.target;
-                        part-caption: root.mode == "schema" ? "Schema" : "Table";
+                        part-caption: root.mode == "data" ? "Table" : "Schema";
                         parts: root.target-parts;
                         part: root.target-part;
                         loading: root.target-loading;
@@ -270,6 +286,15 @@ export component CompareView inherits Rectangle {
                         horizontal-stretch: 1;
                     }
 
+                    if root.mode == "transfer": Text {
+                        text: "Tables the target lacks are created; rows whose key it lacks are added. Nothing in the target is changed or deleted.";
+                        color: Theme.muted-fg;
+                        font-size: Metrics.text-xs;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        horizontal-stretch: 1;
+                    }
+
                     if root.mode == "schema": Text {
                         text: "Tables, columns, keys, checks, foreign keys, indexes, sequences and views.";
                         color: Theme.muted-fg;
@@ -279,9 +304,10 @@ export component CompareView inherits Rectangle {
                     }
 
                     AppButton {
-                        label: root.state == "running" ? "Comparing…" : "Compare";
+                        label: root.state == "running" ? (root.mode == "transfer" ? "Reading…" : "Comparing…") : root.mode == "transfer" ? "List tables" : "Compare";
                         icon: "play";
-                        enabled: root.state != "running" && root.source >= 0 && root.target >= 0
+                        variant: root.mode == "transfer" && root.state == "ready" ? "outline" : "primary";
+                        enabled: root.state != "running" && !root.moving && root.source >= 0 && root.target >= 0
                             && root.source-part >= 0 && root.target-part >= 0;
                         clicked => { root.compare(); }
                     }
@@ -311,7 +337,8 @@ export component CompareView inherits Rectangle {
                 Text {
                     text: root.state == "running" ? "Comparing…"
                         : root.state == "error" ? "The comparison could not finish"
-                        : root.mode == "schema" ? "Compare two schemas" : "Compare the rows of two tables";
+                        : root.mode == "schema" ? "Compare two schemas"
+                        : root.mode == "transfer" ? "Copy tables to another database" : "Compare the rows of two tables";
                     color: Theme.foreground;
                     font-size: Metrics.text-md;
                     font-weight: 500;
@@ -322,6 +349,8 @@ export component CompareView inherits Rectangle {
                     text: root.state == "error" ? root.error
                         : root.mode == "schema"
                         ? "Pick a source and a target. Each difference is listed with the statements that make the target match the source; untick any you want to leave alone."
+                        : root.mode == "transfer"
+                        ? "Pick a source schema and a target schema, on the same server or another one, then List tables. Tick the tables to copy: referenced tables go first, so foreign keys hold."
                         : "Pick two tables and the columns that identify a row. Rows only in the source are inserted, rows only in the target deleted, and changed rows updated.";
                     color: Theme.muted-fg;
                     font-size: Metrics.text-sm;
@@ -354,7 +383,7 @@ export component CompareView inherits Rectangle {
 
                         Checkbox {
                             checked: root.rows.length > 0 && root.chosen == root.rows.length;
-                            enabled: root.rows.length > 0;
+                            enabled: root.rows.length > 0 && !root.moving;
                             toggled(on) => { root.toggle-all(on); }
                         }
                     }
@@ -388,7 +417,7 @@ export component CompareView inherits Rectangle {
                     }
 
                     Text {
-                        text: root.mode == "schema" ? "The two schemas are the same." : "The two tables hold the same rows.";
+                        text: root.mode == "schema" ? "The two schemas are the same." : root.mode == "transfer" ? "The source schema has no tables." : "The two tables hold the same rows.";
                         color: Theme.foreground;
                         font-size: Metrics.text-md;
                         horizontal-alignment: center;
@@ -414,6 +443,7 @@ export component CompareView inherits Rectangle {
                     }
 
                     hover := TouchArea {
+                        enabled: !root.moving;
                         clicked => { root.toggle(i, !row.on); }
                     }
 
@@ -427,6 +457,7 @@ export component CompareView inherits Rectangle {
 
                             Checkbox {
                                 checked: row.on;
+                                enabled: !root.moving;
                                 toggled(on) => { root.toggle(i, on); }
                             }
                         }
@@ -440,13 +471,22 @@ export component CompareView inherits Rectangle {
                                 width: badge-text.preferred-width + 14px;
                                 x: 0;
                                 border-radius: 10px;
-                                property <color> tone: row.change == "missing" ? Theme.success
-                                    : row.change == "extra" ? Theme.destructive : Theme.warning;
+                                property <color> tone: row.change == "missing" || row.change == "new" || row.change == "done" ? Theme.success
+                                    : row.change == "extra" || row.change == "failed" ? Theme.destructive
+                                    : row.change == "exists" || row.change == "running" ? Theme.primary
+                                    : row.change == "skipped" || row.change == "same" ? Theme.muted-fg : Theme.warning;
                                 background: self.tone.with-alpha(0.14);
 
                                 badge-text := Text {
                                     text: row.change == "missing" ? "Only in source"
-                                        : row.change == "extra" ? "Only in target" : "Different";
+                                        : row.change == "extra" ? "Only in target"
+                                        : row.change == "new" ? "New in target"
+                                        : row.change == "exists" ? "In target"
+                                        : row.change == "running" ? "Copying"
+                                        : row.change == "done" ? "Copied"
+                                        : row.change == "failed" ? "Failed"
+                                        : row.change == "skipped" ? "Skipped"
+                                        : row.change == "same" ? "Up to date" : "Different";
                                     color: parent.tone;
                                     font-size: Metrics.text-xs;
                                     font-weight: 600;
@@ -505,11 +545,21 @@ export component CompareView inherits Rectangle {
                         spacing: Metrics.s2;
 
                         Caption {
-                            text: "SCRIPT FOR THE TARGET · " + root.chosen + " of " + root.rows.length + " chosen";
+                            text: root.mode == "transfer"
+                                ? "TRANSFER · " + root.chosen + " of " + root.rows.length + " tables chosen"
+                                : "SCRIPT FOR THE TARGET · " + root.chosen + " of " + root.rows.length + " chosen";
                             horizontal-stretch: 1;
                         }
 
-                        AppButton {
+                        if root.mode == "transfer": AppButton {
+                            label: root.moving ? "Copying…" : "Copy " + root.chosen + " table" + (root.chosen == 1 ? "" : "s");
+                            icon: "upload";
+                            size: "sm";
+                            enabled: root.chosen > 0 && !root.moving;
+                            clicked => { root.transfer(); }
+                        }
+
+                        if root.mode != "transfer": AppButton {
                             label: "Copy";
                             icon: "copy";
                             variant: "outline";
@@ -518,7 +568,7 @@ export component CompareView inherits Rectangle {
                             clicked => { root.copy-script(); }
                         }
 
-                        AppButton {
+                        if root.mode != "transfer": AppButton {
                             label: "Open in SQL editor";
                             icon: "code";
                             size: "sm";
@@ -535,7 +585,8 @@ export component CompareView inherits Rectangle {
                         script-text := Text {
                             x: 0;
                             y: 0;
-                            text: root.script == "" ? "-- Nothing chosen." : root.script;
+                            text: root.script != "" ? root.script
+                                : root.mode == "transfer" ? "What happens is written here as the tables are copied." : "-- Nothing chosen.";
                             color: root.script == "" ? Theme.muted-fg : Theme.foreground;
                             font-size: Metrics.text-xs;
                             font-family: Metrics.font-mono;

@@ -51,7 +51,16 @@ fn row_take() -> usize {
 }
 
 /// The session held for one `(server, database)` pair.
-type Session = Arc<tokio::sync::Mutex<Option<(ConnectionParams, AsyncConnection)>>>;
+/// A kept session: the settings it was opened with, the connection, and when it was last used.
+type Session = Arc<tokio::sync::Mutex<Option<(ConnectionParams, AsyncConnection, Instant)>>>;
+
+/// A session idle this long is checked with a round trip before it is used again, so a server
+/// restart or a dropped network shows up as a quiet reconnect rather than a failed statement.
+const VALIDATE_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Said when a session died with a transaction open: the server has rolled it back.
+const LOST_TRANSACTION: &str = "The connection was lost, so the server rolled back the open \
+     transaction. Studio reconnected; run the statements again.";
 type SessionKey = (u32, String);
 
 /// A probe that really connects, and the sessions Studio keeps open.
@@ -122,12 +131,26 @@ impl DriverProbe {
         let cancels = Arc::clone(&self.cancels);
         self.runtime.spawn(async move {
             let mut slot = session.lock().await;
-            let stale = match slot.as_ref() {
-                Some((params, conn)) => *params != target.params || conn.is_broken(),
+            let mut lost_transaction = false;
+            let stale = match slot.as_mut() {
+                Some((params, conn, used)) => {
+                    if *params != target.params || conn.is_broken() {
+                        true
+                    } else if used.elapsed() >= VALIDATE_AFTER {
+                        // An error that leaves the socket whole (a failed transaction) is
+                        // the session's own state, kept as it is.
+                        let in_transaction = conn.in_transaction();
+                        let dead = conn.query("SELECT 1").await.is_err() && conn.is_broken();
+                        lost_transaction = dead && in_transaction;
+                        dead
+                    } else {
+                        false
+                    }
+                },
                 None => true,
             };
             if stale {
-                if let Some((_, old)) = slot.take() {
+                if let Some((_, old, _)) = slot.take() {
                     old.close().await;
                 }
                 let mut params = target.params.clone();
@@ -140,7 +163,12 @@ impl DriverProbe {
                     },
                 };
                 match AsyncConnection::connect_config(&config).await {
-                    Ok(conn) => {
+                    Ok(mut conn) => {
+                        if let Err(message) = run_init_sql(&mut conn, &params.init_sql).await {
+                            conn.close().await;
+                            reply(Err(message));
+                            return;
+                        }
                         cancels
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner)
@@ -148,7 +176,7 @@ impl DriverProbe {
                                 (target.server, target.database.clone()),
                                 conn.cancel_handle(),
                             );
-                        *slot = Some((target.params.clone(), conn));
+                        *slot = Some((target.params.clone(), conn, Instant::now()));
                     },
                     Err(error) => {
                         reply(Err(describe(&error)));
@@ -156,13 +184,33 @@ impl DriverProbe {
                     },
                 }
             }
-            let Some((_, conn)) = slot.as_mut() else {
+            if lost_transaction {
+                reply(Err(LOST_TRANSACTION.to_owned()));
+                return;
+            }
+            let Some((_, conn, used)) = slot.as_mut() else {
                 reply(Err("The session closed unexpectedly.".to_owned()));
                 return;
             };
-            reply(work(conn).await);
+            let outcome = work(conn).await;
+            *used = Instant::now();
+            reply(outcome);
         });
     }
+}
+
+/// The profile's bootstrap statements, in order, on a fresh session. A failure names the
+/// statement, so a typo in the connection settings is found where it was typed.
+async fn run_init_sql(conn: &mut AsyncConnection, init_sql: &str) -> Result<(), String> {
+    for sql in crate::sql_split::split_statements(init_sql) {
+        if let Err(error) = conn.query(&sql).await {
+            return Err(format!(
+                "Init SQL failed at \"{sql}\": {}",
+                describe_statement_error(&error)
+            ));
+        }
+    }
+    Ok(())
 }
 
 impl Backend for DriverProbe {
@@ -230,8 +278,26 @@ impl Backend for DriverProbe {
                         catalog.objects.push(DbObject { schema, name, kind });
                     }
                 }
-                // Materialized views are listed as tables by information_schema; the engine's own
-                // catalog (readable by a superuser) says which are which.
+                // information_schema.tables marks a materialized view as one; an older server
+                // listed it as a base table, and only its own catalog (readable by a superuser)
+                // told them apart.
+                if let Ok(matviews) = rows(
+                    conn,
+                    "SELECT table_schema, table_name FROM information_schema.tables \
+                     WHERE table_type = 'MATERIALIZED VIEW'",
+                    &[],
+                )
+                .await
+                {
+                    for row in matviews {
+                        let (schema, name) = (cell(Some(&row), 0), cell(Some(&row), 1));
+                        for o in &mut catalog.objects {
+                            if o.kind == ObjectKind::Table && o.schema == schema && o.name == name {
+                                o.kind = ObjectKind::MaterializedView;
+                            }
+                        }
+                    }
+                }
                 if let Ok(matviews) = rows(conn, "SELECT name FROM nusadb_matviews", &[]).await {
                     for row in matviews {
                         let name = cell(Some(&row), 0);
@@ -439,6 +505,10 @@ impl Backend for DriverProbe {
     }
 
     fn copy_in(&self, target: Target, sql: String, data: Vec<u8>, reply: Reply<u64>) {
+        if target.params.read_only {
+            reply(Err(READ_ONLY_REFUSAL.to_owned()));
+            return;
+        }
         self.with_connection(target, reply, move |conn| {
             Box::pin(async move {
                 let mut source: &[u8] = &data;
@@ -474,6 +544,8 @@ impl Backend for DriverProbe {
     }
 
     fn run(&self, target: Target, statements: Vec<String>, reply: Reply<RunReport>) {
+        let read_only = target.params.read_only;
+        let (server, database) = (target.server, target.database.clone());
         self.with_connection(target, reply, move |conn| {
             Box::pin(async move {
                 // Settings › Statement timeout, applied to the session before every script. A
@@ -483,8 +555,25 @@ impl Backend for DriverProbe {
                     .query(&format!("SET statement_timeout = {timeout}"))
                     .await;
                 let mut reports = Vec::with_capacity(statements.len());
+                crate::progress::start(statements.len());
                 for sql in statements {
                     let started = Instant::now();
+                    crate::activity::running(server, &database, &sql);
+                    if read_only && !crate::risk::is_read(&sql) {
+                        reports.push(StatementReport {
+                            sql,
+                            elapsed: started.elapsed(),
+                            outcome: StatementOutcome::Failed {
+                                code: None,
+                                message: READ_ONLY_REFUSAL.to_owned(),
+                            },
+                        });
+                        crate::progress::step();
+                        if crate::prefs::stop_on_error() {
+                            break;
+                        }
+                        continue;
+                    }
                     let outcome = match conn.query(&sql).await {
                         Ok(result) => StatementOutcome::Done {
                             tag: result.tag.clone(),
@@ -505,6 +594,7 @@ impl Backend for DriverProbe {
                         },
                     };
                     let failed = matches!(outcome, StatementOutcome::Failed { .. });
+                    crate::progress::step();
                     reports.push(StatementReport {
                         sql,
                         elapsed: started.elapsed(),
@@ -520,6 +610,7 @@ impl Backend for DriverProbe {
                     TransactionStatus::Failed => TxnState::Failed,
                     _ => TxnState::Idle,
                 };
+                crate::activity::idle(server, &database, txn != TxnState::Idle);
                 Ok(RunReport {
                     statements: reports,
                     txn,
@@ -585,6 +676,7 @@ impl Backend for DriverProbe {
     }
 
     fn disconnect(&self, server: u32) {
+        crate::activity::forget(server);
         let doomed: Vec<Session> = {
             let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
             let keys: Vec<SessionKey> =
@@ -597,7 +689,7 @@ impl Backend for DriverProbe {
             .retain(|k, _| k.0 != server);
         self.runtime.spawn(async move {
             for session in doomed {
-                if let Some((_, conn)) = session.lock().await.take() {
+                if let Some((_, conn, _)) = session.lock().await.take() {
                     conn.close().await;
                 }
             }
@@ -905,6 +997,9 @@ async fn load_model(conn: &mut AsyncConnection) -> Result<crate::erd::Model, Str
     Ok(model)
 }
 
+/// Why a statement did not run on a read-only connection.
+const READ_ONLY_REFUSAL: &str = "Not run: this connection is read-only (Edit server › Advanced). Only statements that read are allowed.";
+
 /// Tables, columns, keys, indexes and views of the database, for schema compare.
 async fn load_snapshot(conn: &mut AsyncConnection) -> Result<crate::compare::Snapshot, String> {
     use crate::compare::{
@@ -1100,6 +1195,7 @@ async fn load_snapshot(conn: &mut AsyncConnection) -> Result<crate::compare::Sna
                     name: ix,
                     unique,
                     columns: vec![column],
+                    hnsw: None,
                 }),
             }
         }
@@ -1128,6 +1224,70 @@ async fn load_snapshot(conn: &mut AsyncConnection) -> Result<crate::compare::Sna
             definition: cell(Some(v), 2),
         })
         .collect();
+    // An older catalog says `vector` without the dimension; the values tell it, so a
+    // CREATE TABLE written from the snapshot declares `vector(n)`.
+    for table in &mut snap.tables {
+        let name = format!(
+            "{}.{}",
+            quote_ident(&table.schema),
+            quote_ident(&table.name)
+        );
+        for column in table.columns.iter_mut().filter(|c| c.data_type == "vector") {
+            let sql = format!(
+                "SELECT max(vector_dims({})) FROM {name}",
+                quote_ident(&column.name)
+            );
+            if let Ok(found) = rows(conn, &sql, &[]).await
+                && let Some(dims) = found
+                    .first()
+                    .map(|r| cell(Some(r), 0))
+                    .filter(|d| !d.is_empty())
+            {
+                column.data_type = format!("vector({dims})");
+            }
+        }
+        // Nor does it say an index is HNSW, or for which metric: EXPLAIN of a
+        // nearest-neighbour query per metric names the index that answers it.
+        let vectors: Vec<(String, usize)> = table
+            .columns
+            .iter()
+            .filter_map(|c| {
+                c.data_type
+                    .strip_prefix("vector(")
+                    .and_then(|d| d.trim_end_matches(')').parse().ok())
+                    .map(|d| (c.name.clone(), d))
+            })
+            .collect();
+        for index in &mut table.indexes {
+            let [column] = index.columns.as_slice() else {
+                continue;
+            };
+            let Some((_, dims)) = vectors.iter().find(|(c, _)| c == column) else {
+                continue;
+            };
+            let probe = format!("'[{}1]'", "0,".repeat(dims.saturating_sub(1)));
+            for metric in crate::vector::Metric::ALL {
+                let sql = format!(
+                    "EXPLAIN SELECT 1 FROM {name} ORDER BY {} {} {probe} LIMIT 1",
+                    quote_ident(column),
+                    metric.operator()
+                );
+                let Ok(plan) = rows(conn, &sql, &[]).await else {
+                    continue;
+                };
+                let lines: Vec<String> = plan.iter().map(|r| cell(Some(r), 0)).collect();
+                if let crate::vector::Plan::Index {
+                    name: used,
+                    opclass,
+                } = crate::vector::read_plan(&lines)
+                    && used == index.name
+                {
+                    index.hnsw = Some(opclass);
+                    break;
+                }
+            }
+        }
+    }
     Ok(snap)
 }
 
@@ -1814,6 +1974,8 @@ fn type_spec(data_type: &str, length: &str, precision: &str, scale: &str) -> Str
             };
             format!("{short}({length})")
         },
+        // The catalog gives a vector's dimension as its length.
+        "vector" if !length.is_empty() => format!("vector({length})"),
         "numeric" if !precision.is_empty() => {
             if scale.is_empty() || scale == "0" {
                 format!("numeric({precision})")
@@ -1867,9 +2029,19 @@ impl ConnectionProbe for DriverProbe {
             },
         };
 
-        let endpoint = params.endpoint();
+        let endpoint = match &params.ssh {
+            Some(t) => format!(
+                "{} through SSH {}@{}:{}",
+                params.endpoint(),
+                t.user,
+                t.host,
+                t.port
+            ),
+            None => params.endpoint(),
+        };
+        let init_sql = params.init_sql.clone();
         self.runtime.spawn(async move {
-            report(attempt(&config, &endpoint).await);
+            report(attempt(&config, &endpoint, &init_sql).await);
         });
     }
 }
@@ -1916,7 +2088,7 @@ fn build_config(params: &ConnectionParams) -> Result<Config, String> {
 ///
 /// A handshake alone is not proof of a usable database — the role may authenticate and still
 /// be unable to run anything — so one trivial round trip is made before calling it reachable.
-async fn attempt(config: &Config, endpoint: &str) -> ProbeOutcome {
+async fn attempt(config: &Config, endpoint: &str, init_sql: &str) -> ProbeOutcome {
     let started = Instant::now();
     let mut conn = match AsyncConnection::connect_config(config).await {
         Ok(conn) => conn,
@@ -1927,6 +2099,10 @@ async fn attempt(config: &Config, endpoint: &str) -> ProbeOutcome {
         },
     };
     let connected = started.elapsed();
+    if let Err(message) = run_init_sql(&mut conn, init_sql).await {
+        conn.close().await;
+        return ProbeOutcome::Failed { message };
+    }
 
     let outcome = match conn.query("SELECT version()").await {
         Ok(result) => {

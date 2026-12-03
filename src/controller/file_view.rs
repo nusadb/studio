@@ -69,10 +69,21 @@ impl Controller {
             self.activate_tab(window, id);
             return;
         }
+        // A dump or a long migration: run it from the file rather than load the editor.
+        if std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > super::script_run::EDITOR_LIMIT
+        {
+            self.script_load(window, &path, None);
+            return;
+        }
+        self.open_in_editor(window, path);
+    }
+
+    /// The file in a new tab, whatever its size up to the editor's limit.
+    pub(super) fn open_in_editor(&self, window: &AppWindow, path: PathBuf) {
         if std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > MAX_SCRIPT_BYTES {
             self.toast(
                 window,
-                "That file is larger than 8 MiB, too large to edit here.",
+                "That file is larger than 8 MiB, too large to edit here. Run it with Run SQL file….",
                 true,
             );
             return;

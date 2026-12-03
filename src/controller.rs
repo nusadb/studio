@@ -39,14 +39,18 @@ mod mon_view;
 mod navigator_view;
 mod notify_view;
 mod object_view;
+mod outline_view;
 mod page_view;
 mod palette_view;
 mod pivot_view;
 mod query_view;
 mod record_view;
 mod rows_model;
+mod script_run;
+mod search_view;
 mod sec_view;
 mod servers_view;
+mod values_view;
 mod vault_view;
 
 pub use bindings::install;
@@ -67,7 +71,7 @@ use crate::tree::{Fetch, Load, Node, PIN_PREFIX, TreeState, kind_tag, server_nod
 use crate::ui::{
     AppWindow, CompareRow, CompletionRow, DesignColumn, DesignFk, DesignIndex, GridCell,
     GridColumn, GridRow, HistoryRow, InspectorSection, MessageRow, PlanRow, Property, QueryTabRow,
-    ResultPart, ServerRow, SqlLayer, TreeRow,
+    ResultPart, ServerRow, SqlLayer, TreeRow, ValueChoice,
 };
 
 /// Sentinel the UI uses for "nothing is selected".
@@ -128,6 +132,14 @@ mod action {
     pub const SECURITY: &str = "Roles & security…";
     pub const DIAGRAM: &str = "ER diagram";
     pub const COMPARE: &str = "Compare with…";
+    pub const TRANSFER: &str = "Transfer data…";
+    pub const RUN_SCRIPT: &str = "Run SQL file…";
+    pub const GEN_SELECT: &str = "SELECT";
+    pub const GEN_INSERT: &str = "INSERT";
+    pub const GEN_UPDATE: &str = "UPDATE";
+    pub const GEN_DELETE: &str = "DELETE";
+    pub const GEN_DDL: &str = "DDL";
+    pub const EXPORT_DATA: &str = "Export data…";
     pub const TABLE_SECURITY: &str = "Privileges & policies…";
     pub const COPY_NAME: &str = "Copy name";
     pub const REFRESH: &str = "Refresh";
@@ -136,12 +148,16 @@ mod action {
     pub const NEW_DATABASE: &str = "New database…";
     pub const NEW_SCHEMA: &str = "New schema…";
     pub const NEW_VIEW: &str = "New view…";
+    pub const NEW_ROLE: &str = "New role…";
+    pub const NEW_MATVIEW: &str = "New materialized view…";
+    pub const NEW_SEQUENCE: &str = "New sequence…";
+    pub const NEW_FUNCTION: &str = "New function…";
     pub const RENAME: &str = "Rename…";
     pub const DUPLICATE: &str = "Duplicate…";
     pub const EXPORT_SQL: &str = "Export as SQL…";
     pub const RECONNECT: &str = "Reconnect";
-    pub const MONITOR: &str = "Activity monitor";
-    pub const SERVER_INFO: &str = "Server details";
+    pub const MONITOR: &str = "Open server monitor";
+    pub const SERVER_INFO: &str = "Open system info";
     pub const ADD_COLUMN: &str = "Add column…";
     pub const COPY_COLUMNS: &str = "Copy column names";
     pub const REMOVE_SERVER: &str = "Remove server…";
@@ -232,6 +248,8 @@ struct Part {
     sql: String,
     result: ResultSet,
     elapsed: std::time::Duration,
+    /// Kept when the script runs again; the new result sets open beside it.
+    pinned: bool,
 }
 
 impl QueryTab {
@@ -291,6 +309,10 @@ enum Pending {
     DropVectorIndex(String),
     /// Take a server off the list (its saved password too).
     RemoveServer(u32),
+    /// Run SQL file… on a production server.
+    RunScript(u32, String),
+    /// Compare › Transfer into a production database.
+    Transfer,
 }
 
 /// The table open in the designer.
@@ -338,6 +360,8 @@ pub struct Controller {
     txn: Cell<TxnState>,
     data: RefCell<Option<DataState>>,
     data_loading: Cell<bool>,
+    /// The Data screen waits for its table's key, so the first page is already in key order.
+    data_awaits_key: Cell<bool>,
     /// The user confirmed quitting; the next close request goes through.
     quitting: Cell<bool>,
     /// Rows per page in the Data screen (Settings).
@@ -358,6 +382,8 @@ pub struct Controller {
     result_edit: RefCell<Option<ResultEdit>>,
     /// Columns the user hid, per grid.
     col_hidden: RefCell<grid_view::Hidden>,
+    /// Column order the user dragged, per grid scope, by name.
+    col_order: RefCell<HashMap<String, Vec<String>>>,
     /// Undo history of staged edits, per grid.
     undo_history: RefCell<HashMap<Which, History>>,
     /// The last result shown in the Query grid, in the server's order, and the ordering the
@@ -374,6 +400,7 @@ pub struct Controller {
     pivot_result: RefCell<Option<ResultSet>>,
     profile: RefCell<Option<analysis_view::ProfileRun>>,
     vectors: RefCell<Option<analysis_view::VectorState>>,
+    search: RefCell<Option<search_view::SearchState>>,
     /// Bumped per Profile / Vectors load, so a late reply for an older one is dropped.
     analysis_serial: Cell<u64>,
     /// Vectors behind the embedding map's points, for "search from this point".
@@ -399,8 +426,19 @@ pub struct Controller {
     security_loading: RefCell<Option<(u32, String)>>,
     security_models: sec_view::SecurityModels,
     monitor: RefCell<Option<mon_view::MonitorState>>,
+    /// The server the Monitor was told to watch, over the navigator's choice.
+    monitor_pick: Cell<Option<u32>>,
+    /// The last reading of every server with a metrics endpoint, for the Monitor's overview.
+    fleet: RefCell<HashMap<u32, mon_view::FleetState>>,
+    fleet_polled: Cell<Option<std::time::Instant>>,
     erd: RefCell<Option<erd_view::ErdState>>,
     compare: RefCell<compare_view::CompareState>,
+    script: RefCell<Option<script_run::ScriptRun>>,
+    script_confirmed: Cell<bool>,
+    values: RefCell<Option<values_view::ValuePick>>,
+    /// The outline: (offset, line, first line of code) of each statement, and which are shown.
+    outline: RefCell<Vec<(usize, usize, String)>>,
+    outline_shown: RefCell<Vec<usize>>,
     /// The database a diagram read is in flight for.
     erd_loading: RefCell<Option<(u32, String)>>,
     erd_boxes: Rc<VecModel<crate::ui::ErdBox>>,
@@ -480,6 +518,7 @@ impl Controller {
             txn: Cell::new(TxnState::Idle),
             data: RefCell::new(None),
             data_loading: Cell::new(false),
+            data_awaits_key: Cell::new(false),
             quitting: Cell::new(false),
             page_size: Cell::new(200),
             catalog_requested: RefCell::new(std::collections::HashSet::new()),
@@ -490,6 +529,7 @@ impl Controller {
             col_widths: RefCell::new(HashMap::new()),
             result_edit: RefCell::new(None),
             col_hidden: RefCell::new(HashMap::new()),
+            col_order: RefCell::new(HashMap::new()),
             undo_history: RefCell::new(HashMap::new()),
             tree_model: Rc::new(VecModel::default()),
             pending: RefCell::new(None),
@@ -499,8 +539,16 @@ impl Controller {
             security_loading: RefCell::new(None),
             security_models: sec_view::SecurityModels::default(),
             monitor: RefCell::new(None),
+            monitor_pick: Cell::new(None),
+            fleet: RefCell::new(HashMap::new()),
+            fleet_polled: Cell::new(None),
             erd: RefCell::new(None),
             compare: RefCell::new(compare_view::CompareState::default()),
+            script: RefCell::new(None),
+            script_confirmed: Cell::new(false),
+            outline: RefCell::new(Vec::new()),
+            outline_shown: RefCell::new(Vec::new()),
+            values: RefCell::new(None),
             erd_loading: RefCell::new(None),
             erd_boxes: Rc::new(VecModel::default()),
             notify: RefCell::new(notify_view::NotifyState::default()),
@@ -523,6 +571,7 @@ impl Controller {
             pivot_result: RefCell::new(None),
             profile: RefCell::new(None),
             vectors: RefCell::new(None),
+            search: RefCell::new(None),
             analysis_serial: Cell::new(0),
             map_rows: RefCell::new(Vec::new()),
             toast_serial: Cell::new(0),
@@ -589,7 +638,6 @@ impl Controller {
         self.erd_follow(window);
     }
 
-    /// The top bar, status bar and the editor's target line.
     /// Load the table list of the editor's database if nothing has yet, so completion and the
     /// "Read-only" check work without first opening the database in the navigator.
     fn ensure_catalog(&self, window: &AppWindow) {
@@ -608,6 +656,7 @@ impl Controller {
         }
     }
 
+    /// The production badge in the top bar and the editor's target line.
     fn publish_target(&self, window: &AppWindow) {
         self.ensure_catalog(window);
         let store = self.store.borrow();
@@ -618,25 +667,20 @@ impl Controller {
                 let live = profile.status == ConnectionStatus::Connected;
                 let label = format!("{} / {}", profile.name, database);
                 window.set_has_target(live);
-                window.set_target_label(label.as_str().into());
-                window.set_connected(live);
-                window.set_connection_label(label.as_str().into());
-                window.set_connection_status(profile.status.as_tag().into());
-                window.set_connection_env(profile.environment.as_tag().into());
-                window.set_status_server(
-                    format!("{} · {}", profile.name, profile.params.endpoint()).into(),
+                window.set_target_label(
+                    if profile.params.read_only {
+                        format!("{label} · read-only")
+                    } else {
+                        label
+                    }
+                    .into(),
                 );
-                window.set_status_database(database.as_str().into());
+                window.set_connection_env(profile.environment.as_tag().into());
             },
             _ => {
                 window.set_has_target(false);
                 window.set_target_label(SharedString::new());
-                window.set_connected(false);
-                window.set_connection_label("Not connected".into());
-                window.set_connection_status(ConnectionStatus::Disconnected.as_tag().into());
                 window.set_connection_env(SharedString::new());
-                window.set_status_server("Not connected".into());
-                window.set_status_database(SharedString::new());
             },
         }
         window.set_txn_state(self.txn.get().as_tag().into());
@@ -677,6 +721,8 @@ impl Controller {
                     actions.push(action::DUPLICATE_SERVER);
                     actions.push("-");
                     if live {
+                        actions.push(action::NEW_QUERY);
+                        actions.push("-");
                         actions.push(action::RECONNECT);
                         actions.push(action::DISCONNECT);
                         actions.push("-");
@@ -711,6 +757,7 @@ impl Controller {
                     actions.push(action::NEW_TABLE);
                     actions.push(action::DIAGRAM);
                     actions.push(action::COMPARE);
+                    actions.push(action::TRANSFER);
                     actions.push(action::SECURITY);
                     if let Some(catalog) = tree.catalog(profile.id, database) {
                         let user_schemas = catalog
@@ -829,6 +876,23 @@ impl Controller {
             actions.extend(creating);
         }
         let mut menu: Vec<SharedString> = actions.iter().map(|a| SharedString::from(*a)).collect();
+        // Tables and views: Generate SQL › and Export data….
+        if selection.as_ref().and_then(object_view::sub_menu).is_none()
+            && let Some(Node::Object { kind, .. }) = shown.as_ref()
+            && kind.has_rows()
+        {
+            if !menu.is_empty() {
+                menu.push("-".into());
+            }
+            menu.push(action::GEN_SELECT.into());
+            if *kind == ObjectKind::Table {
+                for a in [action::GEN_INSERT, action::GEN_UPDATE, action::GEN_DELETE] {
+                    menu.push(a.into());
+                }
+            }
+            menu.push(action::GEN_DDL.into());
+            menu.push(action::EXPORT_DATA.into());
+        }
         let mut extra = shown.as_ref().map(object_view::offered).unwrap_or_default();
         // Servers, databases, schemas and objects can be pinned to the top of the navigator.
         if let Some(node) = shown.as_ref()
@@ -1347,6 +1411,7 @@ fn grid(
                 kind: kind.into(),
                 width: px,
                 offset: 0.0,
+                pos: i32::try_from(i).unwrap_or(0),
             }
         })
         .collect();
@@ -1591,6 +1656,8 @@ fn read_draft(window: &AppWindow) -> ServerDraft {
         ssh_user: window.get_draft_ssh_user().to_string(),
         ssh_key: window.get_draft_ssh_key().to_string(),
         ssh_password: window.get_draft_ssh_password().to_string(),
+        read_only: window.get_draft_read_only(),
+        init_sql: window.get_draft_init_sql().into(),
     }
 }
 
@@ -1613,6 +1680,8 @@ fn write_draft(window: &AppWindow, draft: &ServerDraft) {
     window.set_draft_ssh_user(draft.ssh_user.as_str().into());
     window.set_draft_ssh_key(draft.ssh_key.as_str().into());
     window.set_draft_ssh_password(draft.ssh_password.as_str().into());
+    window.set_draft_read_only(draft.read_only);
+    window.set_draft_init_sql(draft.init_sql.as_str().into());
 }
 
 fn clear_feedback(window: &AppWindow) {

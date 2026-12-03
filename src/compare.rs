@@ -35,6 +35,8 @@ pub struct SnapIndex {
     pub name: String,
     pub unique: bool,
     pub columns: Vec<String>,
+    /// For an HNSW index on a vector column: its operator class (`vector_cosine_ops` …).
+    pub hnsw: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -202,6 +204,13 @@ fn fk_clause(fk: &SnapFk, from: &str, to: &str) -> String {
 
 /// The script's text for an index on `table`.
 fn index_sql(table: &str, ix: &SnapIndex) -> String {
+    if let (Some(opclass), [column]) = (&ix.hnsw, ix.columns.as_slice()) {
+        return format!(
+            "CREATE INDEX {} ON {table} USING hnsw ({} {opclass})",
+            quote_ident(&ix.name),
+            quote_ident(column)
+        );
+    }
     format!(
         "CREATE {}INDEX {} ON {table} ({})",
         if ix.unique { "UNIQUE " } else { "" },
@@ -1285,5 +1294,19 @@ mod tests {
         let rows = vec![r(&[Some("1")]), r(&[Some("1")])];
         assert!(compare_rows(&cols, &rows, &cols, &[], &["id".to_owned()]).is_err());
         assert!(compare_rows(&cols, &[], &cols, &[], &["nope".to_owned()]).is_err());
+    }
+
+    #[test]
+    fn an_hnsw_index_is_created_with_its_operator_class() {
+        let ix = SnapIndex {
+            name: "docs_emb".into(),
+            unique: false,
+            columns: vec!["emb".into()],
+            hnsw: Some("vector_cosine_ops".into()),
+        };
+        assert_eq!(
+            index_sql("\"public\".\"docs\"", &ix),
+            "CREATE INDEX \"docs_emb\" ON \"public\".\"docs\" USING hnsw (\"emb\" vector_cosine_ops)"
+        );
     }
 }

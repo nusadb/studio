@@ -15,13 +15,20 @@ component Choice inherits Rectangle {
     callback picked();
 
     height: 26px;
-    min-width: max(36px, chip-text.preferred-width + 20px);
+    min-width: max(36px, chip-sizer.preferred-width + 20px);
     border-radius: Metrics.radius-sm;
     border-width: 1px;
     border-color: root.active ? Theme.primary : Theme.border;
     background: root.active ? Theme.primary.with-alpha(0.12) : touch.has-hover ? Theme.muted : Colors.transparent;
 
-    chip-text := Text {
+    chip-sizer := Text {
+        visible: false;
+        text: root.label;
+        font-size: Metrics.text-sm;
+        font-weight: 600;
+    }
+
+    Text {
         text: root.label;
         color: root.active ? Theme.primary : Theme.foreground;
         font-size: Metrics.text-sm;
@@ -198,7 +205,7 @@ export component SettingsView inherits Rectangle {
     // or about.
     in-out property <string> section: "general";
     // Whether the search finds anything at all.
-    property <bool> found: SettingsFind.hit("General Restore open tabs Reopen the Query tabs and their SQL from the last session. Reopen the last database Connect to the database that was open when Studio closed. Confirm before quitting Ask when unsaved edits or an open transaction would be lost. Connect timeout How long to wait for a server before giving up. Restore defaults Every setting on every page back to how Studio first started. Servers and history stay.", SettingsFind.query) || SettingsFind.hit("Appearance Theme System follows the light or dark setting of your computer. Density Row height in the grids and the navigator. Details panel A panel on the right with the selected object's details.", SettingsFind.query) || SettingsFind.hit("SQL editor Word wrap Long lines continue on the next line Font size The SQL editor and the value panel. Line numbers  Suggest while typing Tables, columns and keywords as you type. Ctrl+Space always works. Keywords in Format SQL How Format SQL writes SELECT, FROM and the other keywords.", SettingsFind.query) || SettingsFind.hit("Navigator System schemas List information_schema with the other schemas. Column types Show the type beside each column name, as in id (int). Row counts Count the rows of every table when a Tables folder opens. Exact, so slow on very large tables.", SettingsFind.query) || SettingsFind.hit("Data grid Rows per page How many rows the Data screen loads at a time. NULL shown as In every grid. NULL stays grey and italic, so it never reads as text. Striped rows Shade every other row.", SettingsFind.query) || SettingsFind.hit("Query execution Rows kept in the results All: only a LIMIT in the SQL cuts a result. Export always writes every row. Commit Manual: a script opens a transaction that stays open until Commit or Rollback. Statement timeout The server cancels a statement that runs longer. When a statement fails In a script of several statements. Confirm on development servers Ask before DROP, TRUNCATE, or DELETE and UPDATE without WHERE. Production servers always ask. History How many scripts the History tab keeps.", SettingsFind.query) || SettingsFind.hit("Export CSV separator Semicolon suits Excel in regions that write decimals with a comma. CSV header row Column names on the first line.", SettingsFind.query) || SettingsFind.hit("Keyboard shortcuts Run statement at cursor or selection Run whole script Completion Format SQL Find / replace New / close query tab Open / save script Save script as Grid: copy / paste cells Grid: undo / redo staged edit Grid: select all cells Grid: clear selected cells Grid: save staged edits Grid: extend selection Grid: edit cell Value panel: apply Navigator: rename Navigator: edit server or structure Navigator: refresh Navigator: drop Navigator: copy name", SettingsFind.query);
+    property <bool> found: SettingsFind.hit("General Restore open tabs Reopen the Query tabs and their SQL from the last session. Reopen the last database Connect to the database that was open when Studio closed. Confirm before quitting Ask when unsaved edits or an open transaction would be lost. Connect timeout How long to wait for a server before giving up. Restore defaults Every setting on every page back to how Studio first started. Servers and history stay.", SettingsFind.query) || SettingsFind.hit("Appearance Theme System follows the light or dark setting of your computer. Density Row height in the grids and the navigator. Details panel A panel on the right with the selected object's details.", SettingsFind.query) || SettingsFind.hit("SQL editor Word wrap Long lines continue on the next line Font size The SQL editor and the value panel. Line numbers  Suggest while typing Tables, columns and keywords as you type. Ctrl+Space always works. Keywords in Format SQL How Format SQL writes SELECT, FROM and the other keywords.", SettingsFind.query) || SettingsFind.hit("Navigator System schemas List information_schema with the other schemas. Column types Show the type beside each column name, as in id (int). Row counts Count the rows of every table when a Tables folder opens. Exact, so slow on very large tables.", SettingsFind.query) || SettingsFind.hit("Data grid Rows per page How many rows the Data screen loads at a time. NULL shown as In every grid. NULL stays grey and italic, so it never reads as text. Striped rows Shade every other row.", SettingsFind.query) || SettingsFind.hit("Query execution Rows kept in the results All: only a LIMIT in the SQL cuts a result. Export always writes every row. Commit Manual: a script opens a transaction that stays open until Commit or Rollback. Statement timeout The server cancels a statement that runs longer. When a statement fails In a script of several statements. Confirm on development servers Ask before DROP, TRUNCATE, or DELETE and UPDATE without WHERE. Production servers always ask. History How many scripts the History tab keeps.", SettingsFind.query) || SettingsFind.hit("Export CSV separator Semicolon suits Excel in regions that write decimals with a comma. CSV header row Column names on the first line.", SettingsFind.query) || SettingsFind.hit("Keyboard shortcuts Run statement at cursor or selection Run whole script Completion Format SQL Find / replace New / close query tab Open / save script Save script as Toggle comment Duplicate / delete line Move lines up / down Indent / outdent Upper / lower case Go to line Open declaration Outline of the script Maximize results Hide / show results Grid: find in results Grid: copy / paste cells Grid: undo / redo staged edit Grid: select all cells Grid: clear selected cells Grid: save staged edits Grid: extend selection Grid: edit cell Value panel: apply Navigator: rename Navigator: edit server or structure Navigator: refresh Navigator: drop Navigator: copy name", SettingsFind.query);
     callback changed();
     callback restore();
     callback copy(string);
@@ -821,7 +828,7 @@ export component SettingsView inherits Rectangle {
 
                 }
 
-                if SettingsFind.query == "" ? root.section == "keys" : SettingsFind.hit("Keyboard shortcuts Run statement at cursor or selection Run whole script Completion Format SQL Find / replace New / close query tab Open / save script Save script as Grid: copy / paste cells Grid: undo / redo staged edit Grid: select all cells Grid: clear selected cells Grid: save staged edits Grid: extend selection Grid: edit cell Value panel: apply Navigator: rename Navigator: edit server or structure Navigator: refresh Navigator: drop Navigator: copy name", SettingsFind.query): VerticalLayout {
+                if SettingsFind.query == "" ? root.section == "keys" : SettingsFind.hit("Keyboard shortcuts Run statement at cursor or selection Run whole script Completion Format SQL Find / replace New / close query tab Open / save script Save script as Toggle comment Duplicate / delete line Move lines up / down Indent / outdent Upper / lower case Go to line Open declaration Outline of the script Maximize results Hide / show results Grid: find in results Grid: copy / paste cells Grid: undo / redo staged edit Grid: select all cells Grid: clear selected cells Grid: save staged edits Grid: extend selection Grid: edit cell Value panel: apply Navigator: rename Navigator: edit server or structure Navigator: refresh Navigator: drop Navigator: copy name", SettingsFind.query): VerticalLayout {
                     alignment: start;
                     spacing: 0px;
 
@@ -842,6 +849,17 @@ export component SettingsView inherits Rectangle {
                     Shortcut { action: "New / close query tab"; keys: Keys.new-tab + "  ·  " + Keys.close-tab; }
                     Shortcut { action: "Open / save script"; keys: Keys.open + "  ·  " + Keys.save; }
                     Shortcut { action: "Save script as"; keys: Keys.save-as; }
+                    Shortcut { action: "Toggle comment"; keys: Keys.mac ? "⌘/" : "Ctrl+/"; }
+                    Shortcut { action: "Duplicate / delete line"; keys: Keys.mac ? "⌘D  ·  ⇧⌘K" : "Ctrl+D  ·  Ctrl+Shift+K"; }
+                    Shortcut { action: "Move lines up / down"; keys: Keys.mac ? "⌥↑  ·  ⌥↓" : "Alt+↑  ·  Alt+↓"; }
+                    Shortcut { action: "Indent / outdent"; keys: "Tab  ·  Shift+Tab"; }
+                    Shortcut { action: "Upper / lower case"; keys: Keys.mac ? "⇧⌘U  ·  ⇧⌘L" : "Ctrl+Shift+U  ·  Ctrl+Shift+L"; }
+                    Shortcut { action: "Go to line"; keys: Keys.mac ? "⌘G" : "Ctrl+G"; }
+                    Shortcut { action: "Open declaration (table under the caret)"; keys: "F3"; }
+                    Shortcut { action: "Outline of the script"; keys: Keys.mac ? "⇧⌘O" : "Ctrl+Shift+O"; }
+                    Shortcut { action: "Maximize results / restore"; keys: (Keys.mac ? "⇧⌘6" : "Ctrl+Shift+6") + "  ·  double-click a result tab"; }
+                    Shortcut { action: "Hide / show results"; keys: Keys.mac ? "⌘6" : "Ctrl+6"; }
+                    Shortcut { action: "Grid: find in results"; keys: Keys.find + "  ·  F3"; }
                     Shortcut { action: "Grid: copy / paste cells"; keys: Keys.copy + "  ·  " + Keys.paste; }
                     Shortcut { action: "Grid: undo / redo staged edit"; keys: Keys.undo + "  ·  " + Keys.redo; }
                     Shortcut { action: "Grid: select all cells"; keys: Keys.select-all; }

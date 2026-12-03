@@ -80,6 +80,7 @@ impl Controller {
             .add_filter("JSON Lines (pandas, Spark)", &["jsonl"])
             .add_filter("TSV", &["tsv"])
             .add_filter("Markdown table", &["md"])
+            .add_filter("Parquet (pandas, Spark)", &["parquet"])
             .save_file()
     }
 

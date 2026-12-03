@@ -271,6 +271,41 @@ pub fn sparkline(values: &[f64], width: f64, height: f64, top: f64) -> String {
         .join(" ")
 }
 
+/// A round ceiling for a chart's value axis: 1, 2, 5 or 10 times a power of ten, at least 1.
+#[must_use]
+pub fn nice_top(max: f64) -> f64 {
+    if max <= 1.0 {
+        return 1.0;
+    }
+    let mag = 10_f64.powf(max.log10().floor());
+    [1.0, 2.0, 5.0, 10.0]
+        .iter()
+        .map(|m| m * mag)
+        .find(|t| *t >= max)
+        .unwrap_or(10.0 * mag)
+}
+
+/// An SVG path through `points` (seconds ago, value) over the last `span` seconds, in a
+/// `width` × `height` box scaled to `top`: now at the right edge, `span` ago at the left.
+#[must_use]
+pub fn time_path(points: &[(f64, f64)], span: f64, top: f64, width: f64, height: f64) -> String {
+    let shown: Vec<&(f64, f64)> = points.iter().filter(|(ago, _)| *ago <= span).collect();
+    if shown.len() < 2 || span <= 0.0 {
+        return String::new();
+    }
+    let top = top.max(1e-9);
+    shown
+        .iter()
+        .enumerate()
+        .map(|(i, (ago, v))| {
+            let x = width - (ago / span).clamp(0.0, 1.0) * width;
+            let y = height - (v.max(0.0) / top).min(1.0) * height;
+            format!("{} {x:.1} {y:.1}", if i == 0 { "M" } else { "L" })
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// A rate for a tile: `0`, `0.4`, `12`, `1.3k`.
 #[must_use]
 pub fn per_second(value: f64) -> String {
@@ -376,5 +411,16 @@ nusadb_archive_prune_failures_total 0
         assert_eq!(per_second(0.0), "0");
         assert_eq!(per_second(0.44), "0.4");
         assert_eq!(per_second(1234.0), "1.2k");
+    }
+
+    #[test]
+    fn a_time_path_runs_from_the_window_start_to_now() {
+        let points = [(400.0, 9.0), (60.0, 0.0), (30.0, 5.0), (0.0, 10.0)];
+        let path = time_path(&points, 60.0, 10.0, 1000.0, 200.0);
+        assert_eq!(path, "M 0.0 200.0 L 500.0 100.0 L 1000.0 0.0");
+        assert!(time_path(&points[..1], 60.0, 1.0, 10.0, 10.0).is_empty());
+        assert_eq!(nice_top(0.3), 1.0);
+        assert_eq!(nice_top(37.0), 50.0);
+        assert_eq!(nice_top(120.0), 200.0);
     }
 }

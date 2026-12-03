@@ -1,0 +1,288 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme, Metrics } from "../theme.slint";
+import { Icon } from "../components/icon.slint";
+import { AppButton } from "../components/app_button.slint";
+
+// Run SQL file…: a script from disk against a database, with progress, failures and Stop.
+export component ScriptDialog inherits Rectangle {
+    in property <string> name;
+    in property <string> path;
+    in property <string> size;
+    in property <string> target;
+    in property <bool> prod;
+    in property <int> done;
+    in property <int> total;
+    in property <int> ok;
+    in property <int> failed;
+    // "ready" | "running" | "done" | "stopped" | "failed"
+    in property <string> state;
+    in property <string> elapsed;
+    in property <bool> editable;
+    in property <[string]> errors;
+    in property <string> note;
+    callback begin();
+    callback stop();
+    callback close();
+    callback edit();
+
+    property <bool> running: root.state == "running";
+    // Seconds counted here between batches, so the clock moves smoothly.
+    property <int> tenths;
+
+    background: #00000080;
+
+    Timer {
+        interval: 100ms;
+        running: root.running;
+        triggered => { root.tenths += 1; }
+    }
+
+    changed running => {
+        if (self.running) {
+            root.tenths = 0;
+        }
+    }
+
+    TouchArea { }
+
+    keys := FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.Escape && !root.running) {
+                root.close();
+            }
+            return EventResult.accept;
+        }
+    }
+
+    init => {
+        keys.focus();
+    }
+
+    Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2.4;
+        width: min(560px, root.width - 48px);
+        height: min(body.preferred-height, root.height - 48px);
+        border-radius: Metrics.radius-lg;
+        border-width: 1px;
+        border-color: Theme.border;
+        background: Theme.popover;
+        drop-shadow-blur: 24px;
+        drop-shadow-color: #00000066;
+        clip: true;
+
+        TouchArea { }
+
+        body := VerticalLayout {
+            padding: Metrics.s5;
+            spacing: Metrics.s3;
+
+            HorizontalLayout {
+                spacing: Metrics.s3;
+
+                VerticalLayout {
+                    alignment: start;
+                    padding-top: 2px;
+                    horizontal-stretch: 0;
+
+                    Icon {
+                        name: root.state == "done" ? "check" : root.state == "failed" ? "error" : "upload";
+                        tint: root.state == "done" ? Theme.success : root.state == "failed" ? Theme.destructive : Theme.primary;
+                        size: 18px;
+                    }
+                }
+
+                VerticalLayout {
+                    spacing: 3px;
+
+                    Text {
+                        text: root.state == "ready" ? "Run SQL file"
+                            : root.state == "running" ? "Running " + root.name + "…"
+                            : root.state == "stopped" ? "Stopped"
+                            : root.state == "failed" ? (root.done < root.total ? "Stopped at an error" : "Finished with errors")
+                            : "Finished";
+                        color: Theme.foreground;
+                        font-size: Metrics.text-lg;
+                        font-weight: 600;
+                    }
+
+                    Text {
+                        text: root.name + " · " + root.size;
+                        color: Theme.muted-fg;
+                        font-size: Metrics.text-sm;
+                        overflow: elide;
+                    }
+                }
+            }
+
+            // Where it runs
+            Rectangle {
+                border-radius: Metrics.radius;
+                background: root.prod ? Theme.env-prod.with-alpha(0.10) : Theme.muted;
+                border-width: root.prod ? 1px : 0px;
+                border-color: Theme.env-prod.with-alpha(0.5);
+
+                HorizontalLayout {
+                    padding: Metrics.s2;
+                    spacing: Metrics.s2;
+
+                    Text {
+                        text: "On";
+                        color: Theme.muted-fg;
+                        font-size: Metrics.text-sm;
+                        horizontal-stretch: 0;
+                    }
+
+                    Text {
+                        text: root.target != "" ? root.target : "No database chosen: pick one in the navigator first";
+                        color: root.target != "" ? Theme.foreground : Theme.destructive;
+                        font-size: Metrics.text-sm;
+                        font-family: Metrics.font-mono;
+                        font-weight: 600;
+                        overflow: elide;
+                        horizontal-stretch: 1;
+                    }
+
+                    if root.prod: Text {
+                        text: "production";
+                        color: Theme.env-prod;
+                        font-size: Metrics.text-xs;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            if root.state == "ready": Text {
+                text: "Statements run in order on one session, in batches, without opening the file in the editor. "
+                    + "A transaction the file begins carries across batches. Settings › Query execution decides whether an error stops the run.";
+                color: Theme.muted-fg;
+                font-size: Metrics.text-xs;
+                wrap: word-wrap;
+            }
+
+            // Progress
+            if root.state != "ready": VerticalLayout {
+                spacing: Metrics.s2;
+
+                Rectangle {
+                    height: 6px;
+                    border-radius: 3px;
+                    background: Theme.border;
+
+                    Rectangle {
+                        x: 0;
+                        height: parent.height;
+                        border-radius: 3px;
+                        width: parent.width * min(1, root.done / max(1, root.total));
+                        background: root.failed > 0 ? Theme.warning : root.state == "done" ? Theme.success : Theme.primary;
+                        animate width { duration: 150ms; }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: Metrics.s3;
+
+                    Text {
+                        text: root.done + " of " + root.total + " statements";
+                        color: Theme.foreground;
+                        font-size: Metrics.text-sm;
+                        font-family: Metrics.font-mono;
+                    }
+
+                    Text {
+                        text: root.ok + " ok";
+                        color: Theme.success;
+                        font-size: Metrics.text-sm;
+                        font-family: Metrics.font-mono;
+                    }
+
+                    if root.failed > 0: Text {
+                        text: root.failed + " failed";
+                        color: Theme.destructive;
+                        font-size: Metrics.text-sm;
+                        font-family: Metrics.font-mono;
+                    }
+
+                    Rectangle { }
+
+                    Text {
+                        text: root.running ? Math.floor(root.tenths / 10) + "." + Math.mod(root.tenths, 10) + " s" : root.elapsed;
+                        color: Theme.muted-fg;
+                        font-size: Metrics.text-sm;
+                        font-family: Metrics.font-mono;
+                    }
+                }
+            }
+
+            if root.note != "": Text {
+                text: root.note;
+                color: Theme.warning;
+                font-size: Metrics.text-sm;
+                wrap: word-wrap;
+            }
+
+            if root.errors.length > 0: Rectangle {
+                height: min(180px, root.errors.length * 44px + 8px);
+                border-radius: Metrics.radius;
+                border-width: 1px;
+                border-color: Theme.destructive.with-alpha(0.35);
+                background: Theme.destructive.with-alpha(0.05);
+
+                errs := ScrollView {
+                    VerticalLayout {
+                        width: errs.visible-width;
+                        padding: Metrics.s2;
+                        spacing: Metrics.s2;
+                        alignment: start;
+
+                        for e in root.errors: Text {
+                            text: e;
+                            color: Theme.destructive;
+                            font-size: Metrics.text-xs;
+                            font-family: Metrics.font-mono;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: Metrics.s2;
+
+                if root.state == "ready" && root.editable: AppButton {
+                    label: "Open in editor";
+                    variant: "ghost";
+                    horizontal-stretch: 0;
+                    clicked => { root.edit(); }
+                }
+
+                Rectangle { }
+
+                if !root.running: AppButton {
+                    label: root.state == "ready" ? "Cancel" : "Close";
+                    variant: root.state == "ready" ? "ghost" : "outline";
+                    horizontal-stretch: 0;
+                    clicked => { root.close(); }
+                }
+
+                if root.running: AppButton {
+                    label: "Stop";
+                    icon: "stop";
+                    variant: "outline";
+                    horizontal-stretch: 0;
+                    clicked => { root.stop(); }
+                }
+
+                if root.state == "ready" || root.state == "stopped" || root.state == "failed": AppButton {
+                    label: root.state == "ready" ? "Run" : "Run again";
+                    icon: "play";
+                    variant: root.prod ? "danger" : "primary";
+                    horizontal-stretch: 0;
+                    enabled: root.target != "" && root.total > 0;
+                    clicked => { root.begin(); }
+                }
+            }
+        }
+    }
+}

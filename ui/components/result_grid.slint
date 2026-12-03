@@ -48,6 +48,32 @@ export component ResultGrid inherits Rectangle {
     in-out property <int> anchor-col: -1;
     // Which columns are foreign keys ("Go to referenced row"); empty where none are known.
     in property <[bool]> fk-columns;
+    // Column index at each screen position, left to right (empty: result order).
+    in property <[int]> order;
+    // A header was dragged to another place: (column index, new screen position).
+    callback column-moved(int, int);
+    // A header being dragged: its column, and the pointer in content coordinates.
+    property <int> drag-from: -1;
+    property <length> drag-x;
+    property <bool> drag-suppress;
+    property <int> drop-col: root.drag-from >= 0 ? root.col-at(root.drag-x) : -1;
+    property <bool> drop-after: root.drop-col >= 0
+        && root.drag-x > root.columns[root.drop-col].offset + root.columns[root.drop-col].width / 2;
+    pure function pos-of(c: int) -> int {
+        return c >= 0 && c < root.columns.length ? root.columns[c].pos : c;
+    }
+    pure function at-pos(p: int) -> int {
+        return p >= 0 && p < root.order.length ? root.order[p] : p;
+    }
+    // The next visible column left (-1) or right (+1) of the selected one on screen.
+    pure function neighbour(delta: int) -> int {
+        let p = root.pos-of(root.selected-col) + delta;
+        let q = p + delta;
+        return p >= 0 && p < root.columns.length
+            ? (root.columns[root.at-pos(p)].width > 0 ? root.at-pos(p)
+                : (q >= 0 && q < root.columns.length ? root.at-pos(q) : root.selected-col))
+            : root.selected-col;
+    }
     // Leading columns kept in view while scrolling sideways ("Freeze up to here"); 0 for none.
     in-out property <int> frozen: 0;
     // Another result has other columns: nothing stays frozen.
@@ -55,7 +81,7 @@ export component ResultGrid inherits Rectangle {
         root.frozen = 0;
     }
     property <length> frozen-w: root.frozen > 0 && root.frozen <= root.columns.length
-        ? root.columns[root.frozen - 1].offset + root.columns[root.frozen - 1].width : 0px;
+        ? root.columns[root.at-pos(root.frozen - 1)].offset + root.columns[root.at-pos(root.frozen - 1)].width : 0px;
     // Clicking a header asks for an ordering; the owner decides how (locally or on the server).
     in property <bool> sortable: true;
     in property <bool> editable;
@@ -93,6 +119,17 @@ export component ResultGrid inherits Rectangle {
 
     property <length> content-w: root.gutter + root.columns-width;
     property <length> row-h: Metrics.grid-row-h;
+
+    // Find in results (Ctrl+F): the owner searches every row and moves the selection.
+    // Mode: "next", "prev", or "here" (the current cell counts, while typing).
+    callback find(string, string);
+    in property <string> find-status;
+    in property <int> reveal-request;
+    changed reveal-request => {
+        root.reveal();
+    }
+    property <bool> find-open;
+    property <string> find-text;
 
     // Bumped by the owner to hand the keyboard to the grid.
     in property <int> focus-request;
@@ -144,11 +181,9 @@ export component ResultGrid inherits Rectangle {
             root.anchor-row = -1;
             root.anchor-col = -1;
         }
-        let step = c < root.selected-col ? -1 : 1;
         let c1 = max(0, min(root.columns.length - 1, c));
-        let c2 = root.columns[c1].width > 0 ? c1 : max(0, min(root.columns.length - 1, c1 + step));
         root.selected-row = max(0, min(root.rows.length - 1, r));
-        root.selected-col = root.columns[c2].width > 0 ? c2 : root.selected-col;
+        root.selected-col = root.columns[c1].width > 0 ? c1 : (root.selected-col >= 0 ? root.selected-col : c1);
         root.reveal();
         root.cell-clicked(root.selected-row, root.selected-col);
         root.block-changed(root.r1, root.c1, root.r2, root.c2);
@@ -157,11 +192,14 @@ export component ResultGrid inherits Rectangle {
     // The selected block, corner by corner.
     out property <int> r1: root.anchor-row < 0 ? root.selected-row : min(root.anchor-row, root.selected-row);
     out property <int> r2: root.anchor-row < 0 ? root.selected-row : max(root.anchor-row, root.selected-row);
-    property <int> c1: root.anchor-row < 0 ? root.selected-col : min(root.anchor-col, root.selected-col);
-    property <int> c2: root.anchor-row < 0 ? root.selected-col : max(root.anchor-col, root.selected-col);
+    // Left and right edges of the block in screen positions, and the columns there.
+    property <int> p1: root.anchor-row < 0 ? root.pos-of(root.selected-col) : min(root.pos-of(root.anchor-col), root.pos-of(root.selected-col));
+    property <int> p2: root.anchor-row < 0 ? root.pos-of(root.selected-col) : max(root.pos-of(root.anchor-col), root.pos-of(root.selected-col));
+    property <int> c1: root.at-pos(root.p1);
+    property <int> c2: root.at-pos(root.p2);
 
     pure function in-block(r: int, c: int) -> bool {
-        return root.anchor-row >= 0 && r >= root.r1 && r <= root.r2 && c >= root.c1 && c <= root.c2;
+        return root.anchor-row >= 0 && r >= root.r1 && r <= root.r2 && root.pos-of(c) >= root.p1 && root.pos-of(c) <= root.p2;
     }
 
     function act(name: string) {
@@ -177,14 +215,18 @@ export component ResultGrid inherits Rectangle {
     property <int> menu-col;
     property <[string]> cell-items: root.editable
         ? (root.filterable
-            ? ["Open record view", "Go to referenced row", "-", "Copy", "Copy with headers", "Copy as INSERT", "Copy as Markdown", "Paste", "-", "Set NULL", "Pick a date…", "Revert", "-", "Filter by this value", "Hide column"]
-            : ["Open record view", "Go to referenced row", "-", "Copy", "Copy with headers", "Copy as INSERT", "Copy as Markdown", "Paste", "-", "Set NULL", "Pick a date…", "Revert", "-", "Hide column"])
+            ? ["Open record view", "Go to referenced row", "-", "Copy", "Copy with headers", "Copy as INSERT", "Copy as Markdown", "Paste", "-", "Add row", "Duplicate row", "Delete row", "-", "Set NULL", "Pick a date…", "Revert", "-", "Filter by this value", "Group by these columns", "Hide column"]
+            : ["Open record view", "Go to referenced row", "-", "Copy", "Copy with headers", "Copy as INSERT", "Copy as Markdown", "Paste", "-", "Add row", "Duplicate row", "Delete row", "-", "Set NULL", "Pick a date…", "Revert", "-", "Group by these columns", "Hide column"])
         : (root.filterable
-            ? ["Open record view", "Go to referenced row", "-", "Copy", "Copy with headers", "Copy as INSERT", "Copy as Markdown", "-", "Filter by this value", "Hide column"]
-            : ["Open record view", "Go to referenced row", "-", "Copy", "Copy with headers", "Copy as INSERT", "Copy as Markdown", "-", "Hide column"]);
-    property <[string]> header-items: root.has-hidden
-        ? ["Sort ascending", "Sort descending", "-", "Copy column name", "Fit width", "Hide column", "Show all columns", "-", root.frozen > 0 ? "Unfreeze columns" : "Freeze up to here"]
-        : ["Sort ascending", "Sort descending", "-", "Copy column name", "Fit width", "Hide column", "-", root.frozen > 0 ? "Unfreeze columns" : "Freeze up to here"];
+            ? ["Open record view", "Go to referenced row", "-", "Copy", "Copy with headers", "Copy as INSERT", "Copy as Markdown", "-", "Filter by this value", "Group by these columns", "Hide column"]
+            : ["Open record view", "Go to referenced row", "-", "Copy", "Copy with headers", "Copy as INSERT", "Copy as Markdown", "-", "Group by these columns", "Hide column"]);
+    property <[string]> header-items: root.filterable
+        ? (root.has-hidden
+        ? ["Sort ascending", "Sort descending", "Filter by values…", "Group by this column", "-", "Copy column name", "Fit width", "Hide column", "Show all columns", "Reset column order", "-", root.frozen > 0 ? "Unfreeze columns" : "Freeze up to here"]
+        : ["Sort ascending", "Sort descending", "Filter by values…", "Group by this column", "-", "Copy column name", "Fit width", "Hide column", "Reset column order", "-", root.frozen > 0 ? "Unfreeze columns" : "Freeze up to here"])
+        : root.has-hidden
+        ? ["Sort ascending", "Sort descending", "Group by this column", "-", "Copy column name", "Fit width", "Hide column", "Show all columns", "Reset column order", "-", root.frozen > 0 ? "Unfreeze columns" : "Freeze up to here"]
+        : ["Sort ascending", "Sort descending", "Group by this column", "-", "Copy column name", "Fit width", "Hide column", "Reset column order", "-", root.frozen > 0 ? "Unfreeze columns" : "Freeze up to here"];
     property <[string]> menu-items: root.menu-header ? root.header-items : root.cell-items;
 
     // Entries that only make sense for some cells.
@@ -216,6 +258,11 @@ export component ResultGrid inherits Rectangle {
         if (label == "Copy as Markdown") { root.act("copy-markdown"); }
         if (label == "Paste") { root.paste(); }
         if (label == "Set NULL") { root.act("set-null"); }
+        if (label == "Duplicate row") { root.act("duplicate-row"); }
+        if (label == "Add row") { root.act("add-row"); }
+        if (label == "Group by these columns") { root.act("group"); }
+        if (label == "Group by this column") { root.action("group", -1, root.menu-col, -1, root.menu-col); }
+        if (label == "Delete row") { root.act("delete-row"); }
         if (label == "Revert") { root.act("revert"); }
         if (label == "Filter by this value") {
             root.action("filter", root.selected-row, root.selected-col, root.selected-row, root.selected-col);
@@ -225,8 +272,10 @@ export component ResultGrid inherits Rectangle {
             root.action("hide", -1, c, -1, c);
         }
         if (label == "Show all columns") { root.action("show-all", -1, -1, -1, -1); }
+        if (label == "Filter by values…") { root.action("values", -1, root.menu-col, -1, root.menu-col); }
+        if (label == "Reset column order") { root.action("reset-order", -1, -1, -1, -1); }
         if (label == "Fit width") { root.column-fit(root.menu-col); }
-        if (label == "Freeze up to here") { root.frozen = root.menu-col + 1; }
+        if (label == "Freeze up to here") { root.frozen = root.pos-of(root.menu-col) + 1; }
         if (label == "Unfreeze columns") { root.frozen = 0; }
         if (label == "Sort ascending") { root.action("sort-asc", -1, root.menu-col, -1, root.menu-col); }
         if (label == "Sort descending") { root.action("sort-desc", -1, root.menu-col, -1, root.menu-col); }
@@ -334,7 +383,7 @@ export component ResultGrid inherits Rectangle {
             }
             if (event.text == Key.Tab || event.text == Key.Backtab) {
                 root.commit();
-                root.select(root.selected-row, root.selected-col + (event.modifiers.shift || event.text == Key.Backtab ? -1 : 1));
+                root.select(root.selected-row, root.neighbour(event.modifiers.shift || event.text == Key.Backtab ? -1 : 1));
                 return accept;
             }
             if (event.text == Key.UpArrow || event.text == Key.DownArrow) {
@@ -347,6 +396,18 @@ export component ResultGrid inherits Rectangle {
 
         key-pressed(event) => {
             let m = event.modifiers;
+            if (Keys.primary(m.control, m.meta) && !m.alt && Keys.is(event.text, "f")) {
+                root.find-open = true;
+                find-input.focus();
+                find-input.select-all();
+                return accept;
+            }
+            if (event.text == Key.F3) {
+                if (root.find-text != "") {
+                    root.find(root.find-text, m.shift ? "prev" : "next");
+                }
+                return accept;
+            }
             if (Keys.primary(m.control, m.meta) && !m.alt && Keys.is(event.text, "s")) {
                 root.save-requested();
                 return accept;
@@ -362,13 +423,13 @@ export component ResultGrid inherits Rectangle {
             }
             if (primary && Keys.is(event.text, "a") && root.rows.length > 0) {
                 root.selected-row = 0;
-                root.selected-col = 0;
-                root.select-to(root.rows.length - 1, root.columns.length - 1, true);
+                root.selected-col = root.at-pos(0);
+                root.select-to(root.rows.length - 1, root.at-pos(root.columns.length - 1), true);
                 return accept;
             }
             if (root.selected-row < 0) {
                 if (event.text == Key.DownArrow || event.text == Key.RightArrow) {
-                    root.select(0, 0);
+                    root.select(0, root.at-pos(0));
                     return accept;
                 }
                 return reject;
@@ -386,11 +447,11 @@ export component ResultGrid inherits Rectangle {
                 return accept;
             }
             if (event.text == Key.LeftArrow || event.text == Key.Backtab) {
-                root.select-to(root.selected-row, root.selected-col - 1, m.shift && event.text == Key.LeftArrow);
+                root.select-to(root.selected-row, root.neighbour(-1), m.shift && event.text == Key.LeftArrow);
                 return accept;
             }
             if (event.text == Key.RightArrow || event.text == Key.Tab) {
-                root.select-to(root.selected-row, root.selected-col + 1, m.shift && event.text == Key.RightArrow);
+                root.select-to(root.selected-row, root.neighbour(1), m.shift && event.text == Key.RightArrow);
                 return accept;
             }
             if (event.text == Key.Return && event.modifiers.shift) {
@@ -445,13 +506,16 @@ export component ResultGrid inherits Rectangle {
             background: Theme.border;
         }
 
-        HorizontalLayout {
+        Rectangle {
             x: body.viewport-x;
+            y: 0;
             width: root.content-w;
-            alignment: start;
+            height: parent.height;
 
             Rectangle {
+                x: 0;
                 width: root.gutter;
+                height: parent.height;
 
                 Rectangle {
                     x: parent.width - 1px;
@@ -461,22 +525,50 @@ export component ResultGrid inherits Rectangle {
                 }
             }
 
+            // Placed by offset, so a column dragged elsewhere is drawn where it now sits.
             for column[c] in root.columns: Rectangle {
+                x: root.gutter + column.offset;
+                y: 0;
+                height: parent.height;
                 width: column.width;
                 // A hidden column keeps its place (and its index) with no width.
                 visible: column.width > 0;
                 clip: true;
-                background: head-touch.has-hover && root.sortable ? Theme.muted : Colors.transparent;
+                background: root.drag-from == c ? Theme.primary.with-alpha(0.12)
+                    : head-touch.has-hover && root.sortable ? Theme.muted : Colors.transparent;
 
                 head-touch := TouchArea {
-                    mouse-cursor: root.sortable ? MouseCursor.pointer : MouseCursor.default;
+                    mouse-cursor: root.drag-from >= 0 ? MouseCursor.grabbing : root.sortable ? MouseCursor.pointer : MouseCursor.default;
                     clicked => {
+                        if (root.drag-suppress) {
+                            root.drag-suppress = false;
+                            return;
+                        }
                         if (root.sortable) {
                             root.commit();
                             root.header-clicked(c);
                         }
                     }
+                    // Drag a header sideways to move its column.
+                    moved => {
+                        if (self.pressed && (root.drag-from >= 0 || abs(self.mouse-x - self.pressed-x) > 8px)) {
+                            root.drag-from = c;
+                            root.drag-x = max(0px, column.offset + self.mouse-x);
+                        }
+                    }
                     pointer-event(e) => {
+                        if (e.kind == PointerEventKind.up && e.button == PointerEventButton.left && root.drag-from >= 0) {
+                            let from = root.pos-of(root.drag-from);
+                            let target = root.pos-of(root.drop-col) + (root.drop-after ? 1 : 0);
+                            let to = target > from ? target - 1 : target;
+                            if (root.drop-col >= 0 && to != from) {
+                                root.commit();
+                                root.column-moved(root.drag-from, to);
+                            }
+                            root.drag-from = -1;
+                            root.drag-suppress = true;
+                            return;
+                        }
                         if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right) {
                             root.commit();
                             root.menu-header = true;
@@ -549,6 +641,16 @@ export component ResultGrid inherits Rectangle {
             }
         }
 
+        // Where a dragged column would land.
+        if root.drop-col >= 0: Rectangle {
+            x: body.viewport-x + root.gutter + root.columns[root.drop-col].offset
+                + (root.drop-after ? root.columns[root.drop-col].width : 0px) - 1px;
+            y: 0;
+            width: 3px;
+            height: parent.height;
+            background: Theme.primary;
+        }
+
         // Frozen columns stay at the left edge, over the ones scrolled under them.
         if root.frozen > 0: Rectangle {
             x: 0;
@@ -559,7 +661,7 @@ export component ResultGrid inherits Rectangle {
             for column[c] in root.columns: Rectangle {
                 x: root.gutter + column.offset;
                 width: column.width;
-                visible: c < root.frozen && column.width > 0;
+                visible: column.pos < root.frozen && column.width > 0;
                 clip: true;
 
                 Text {
@@ -620,11 +722,15 @@ export component ResultGrid inherits Rectangle {
                 : Prefs.striped && Math.mod(row-item.r, 2) == 1 ? Theme.zebra
                 : Colors.transparent;
 
-            HorizontalLayout {
-                alignment: start;
+            Rectangle {
+                x: 0;
+                width: parent.width;
+                height: parent.height;
 
                 Rectangle {
+                    x: 0;
                     width: root.gutter;
+                    height: parent.height;
                     background: Theme.card;
 
                     Rectangle {
@@ -645,8 +751,8 @@ export component ResultGrid inherits Rectangle {
                             if (!e.modifiers.shift || root.anchor-row < 0) {
                                 root.anchor-row = e.modifiers.shift ? root.selected-row : row-item.r;
                             }
-                            root.anchor-col = root.columns.length - 1;
-                            root.select-to(row-item.r, 0, true);
+                            root.anchor-col = root.at-pos(root.columns.length - 1);
+                            root.select-to(row-item.r, root.at-pos(0), true);
                             keys.focus();
                         }
                     }
@@ -663,7 +769,9 @@ export component ResultGrid inherits Rectangle {
                 }
 
                 for cell[c] in row-item.line.cells: Rectangle {
-                    width: c < root.columns.length ? root.columns[c].width : 120px;
+                    x: c < root.columns.length ? root.gutter + root.columns[c].offset : 0px;
+                    height: parent.height;
+                    width: c < root.columns.length ? root.columns[c].width : 0px;
                     visible: self.width > 0;
                     clip: true;
                     property <bool> picked: row-item.r == root.selected-row && c == root.selected-col;
@@ -841,7 +949,7 @@ export component ResultGrid inherits Rectangle {
                 for cell[c] in row-item.line.cells: Rectangle {
                     x: c < root.columns.length ? root.gutter + root.columns[c].offset : 0px;
                     width: c < root.columns.length ? root.columns[c].width : 0px;
-                    visible: c < root.frozen && self.width > 0;
+                    visible: root.pos-of(c) < root.frozen && self.width > 0;
                     clip: true;
                     background: row-item.r == root.selected-row && c == root.selected-col ? Theme.primary.with-alpha(0.14)
                         : root.in-block(row-item.r, c) ? Theme.primary.with-alpha(0.14) : Colors.transparent;
@@ -896,6 +1004,18 @@ export component ResultGrid inherits Rectangle {
         color: Theme.muted-fg;
         font-size: Metrics.text-sm;
         horizontal-alignment: center;
+    }
+
+    // The entry picked runs once the menu has closed: closing hands the keyboard back to the
+    // grid, which would otherwise take it from a dialog the entry opened.
+    property <string> menu-picked;
+    menu-later := Timer {
+        interval: 30ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            root.menu-pick(root.menu-picked);
+        }
     }
 
     // One menu for cells and headers, drawn above everything (it is not clipped by the grid).
@@ -953,12 +1073,139 @@ export component ResultGrid inherits Rectangle {
 
                         item-touch := TouchArea {
                             clicked => {
-                                root.menu-pick(label);
+                                root.menu-picked = label;
+                                menu-later.running = true;
                             }
                         }
                     }
                 }
             }
+        }
+    }
+
+    // ── Find in results ─────────────────────────────────────────────────────
+    if root.find-open: Rectangle {
+        x: root.width - self.width - 16px;
+        y: 6px;
+        width: 360px;
+        height: 34px;
+        border-radius: Metrics.radius;
+        border-width: 1px;
+        border-color: Theme.border;
+        background: Theme.popover;
+        drop-shadow-blur: 10px;
+        drop-shadow-color: #00000030;
+
+        HorizontalLayout {
+            padding-left: Metrics.s2;
+            padding-right: 4px;
+            spacing: Metrics.s1;
+
+            VerticalLayout {
+                alignment: center;
+
+                Icon {
+                    name: "search";
+                    tint: Theme.muted-fg;
+                    size: 13px;
+                }
+            }
+
+            Rectangle {
+                horizontal-stretch: 1;
+                clip: true;
+
+                if root.find-text == "": Text {
+                    x: 4px;
+                    text: "Find in results";
+                    color: Theme.muted-fg;
+                    font-size: Metrics.text-sm;
+                    vertical-alignment: center;
+                    height: parent.height;
+                }
+            }
+
+            Text {
+                text: root.find-status;
+                color: root.find-status == "No match" ? Theme.destructive : Theme.muted-fg;
+                font-size: Metrics.text-xs;
+                font-family: Metrics.font-mono;
+                vertical-alignment: center;
+                horizontal-stretch: 0;
+            }
+
+            for b in [{ icon: "prev", mode: "prev" }, { icon: "next", mode: "next" }]: Rectangle {
+                width: 24px;
+                border-radius: Metrics.radius;
+                background: fb.has-hover ? Theme.muted : Colors.transparent;
+
+                Icon {
+                    name: b.icon;
+                    tint: Theme.foreground;
+                    size: 12px;
+                }
+
+                fb := TouchArea {
+                    clicked => {
+                        if (root.find-text != "") {
+                            root.find(root.find-text, b.mode);
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
+                width: 24px;
+                border-radius: Metrics.radius;
+                background: fc.has-hover ? Theme.muted : Colors.transparent;
+
+                Icon {
+                    name: "close";
+                    tint: Theme.muted-fg;
+                    size: 11px;
+                }
+
+                fc := TouchArea {
+                    clicked => {
+                        root.find-open = false;
+                        keys.focus();
+                    }
+                }
+            }
+        }
+    }
+
+    // The input lives outside the `if`, so Ctrl+F can focus it; it sits over the bar's field.
+    find-input := TextInput {
+        x: root.width - 360px - 16px + 26px;
+        y: 6px + 7px;
+        height: 20px;
+        width: root.find-open ? 360px - 26px - 140px : 0px;
+        visible: root.find-open;
+        enabled: root.find-open;
+        text <=> root.find-text;
+        color: Theme.foreground;
+        font-size: Metrics.text-sm;
+        vertical-alignment: center;
+        single-line: true;
+        edited => {
+            if (self.text != "") {
+                root.find(self.text, "here");
+            }
+        }
+        key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                root.find-open = false;
+                keys.focus();
+                return accept;
+            }
+            if (event.text == Key.Return) {
+                if (self.text != "") {
+                    root.find(self.text, event.modifiers.shift ? "prev" : "next");
+                }
+                return accept;
+            }
+            return reject;
         }
     }
 

@@ -148,6 +148,137 @@ impl Controller {
     }
 
     /// Replace the editor's whole script as an edit (the tab's file, if any, becomes dirty).
+    /// A line-editing command from the editor's keys (see `crate::editing`).
+    pub(super) fn edit_command(
+        &self,
+        window: &AppWindow,
+        command: &str,
+        text: &str,
+        anchor: usize,
+        caret: usize,
+    ) {
+        use crate::editing as e;
+        // The editor's text is the truth: what was typed last may not have reached `sql` yet.
+        // Commands about the panes send no text and leave it alone.
+        let about_panes = matches!(command, "toggle-results" | "maximize-results");
+        if !about_panes && *self.sql.borrow() != text {
+            self.sql.replace(text.to_owned());
+        }
+        let fit = |at: usize| {
+            let mut at = at.min(text.len());
+            while !text.is_char_boundary(at) {
+                at -= 1;
+            }
+            at
+        };
+        let (a, b) = (fit(anchor), fit(caret));
+        if command == "outline" {
+            self.outline_open(window);
+            return;
+        }
+        if command == "declaration" {
+            self.open_declaration(window, text, b);
+            return;
+        }
+        if command == "goto" {
+            let (line, _) = e::line_col(text, b);
+            let lines = text.matches('\n').count() + 1;
+            self.prompt_open(
+                window,
+                super::object_view::Prompt::GoToLine,
+                "Go to line",
+                &format!("1 to {lines}; line:column works too."),
+                &line.to_string(),
+                "",
+                "Go",
+            );
+            return;
+        }
+        let done = match command {
+            "comment" => Some(e::toggle_comment(text, a, b)),
+            "duplicate" => Some(e::duplicate_lines(text, a, b)),
+            "delete-line" => Some(e::delete_lines(text, a, b)),
+            "line-up" => e::move_lines(text, a, b, true),
+            "line-down" => e::move_lines(text, a, b, false),
+            "indent" => Some(e::indent(text, a, b)),
+            "outdent" => Some(e::outdent(text, a, b)),
+            "upper" => Some(e::change_case(text, a, b, true)),
+            "lower" => Some(e::change_case(text, a, b, false)),
+            "newline" => Some(e::newline(text, a, b)),
+            _ => None,
+        };
+        let Some((new, anchor, caret)) = done else {
+            return;
+        };
+        self.set_script(window, &new);
+        self.close_completions(window);
+        // The caret goes to its first offset, selecting up to the second.
+        self.move_caret_with(window, anchor, (anchor != caret).then_some(caret), true);
+    }
+
+    /// F3 on a name (open declaration): the table, view, sequence
+    /// or function under the caret opens on its object page.
+    fn open_declaration(&self, window: &AppWindow, text: &str, at: usize) {
+        let is_name = |c: char| c.is_alphanumeric() || c == '_' || c == '.' || c == '"';
+        let start = text[..at]
+            .char_indices()
+            .rev()
+            .take_while(|(_, c)| is_name(*c))
+            .last()
+            .map_or(at, |(i, _)| i);
+        let end = text[at..]
+            .char_indices()
+            .find(|(_, c)| !is_name(*c))
+            .map_or(text.len(), |(i, _)| at + i);
+        let word = text[start..end].trim_matches('.');
+        let parts: Vec<String> = word
+            .split('.')
+            .map(|p| p.trim_matches('"').to_owned())
+            .filter(|p| !p.is_empty())
+            .collect();
+        let Some((server, database)) = self.target.borrow().clone() else {
+            return;
+        };
+        let found = {
+            let tree = self.tree.borrow();
+            tree.catalog(server, &database).and_then(|catalog| {
+                // `schema.name` or `name`; with `alias.column` the last part is a column, so
+                // the first part is tried too.
+                let want = |schema: Option<&str>, name: &str| {
+                    catalog.objects.iter().find(|o| {
+                        o.name.eq_ignore_ascii_case(name)
+                            && schema.is_none_or(|s| o.schema.eq_ignore_ascii_case(s))
+                    })
+                };
+                match parts.as_slice() {
+                    [name] => want(None, name),
+                    [schema, name] => want(Some(schema), name).or_else(|| want(None, schema)),
+                    [_, schema, name, ..] => want(Some(schema), name),
+                    [] => None,
+                }
+                .cloned()
+            })
+        };
+        let Some(object) = found else {
+            if !word.is_empty() {
+                self.toast(
+                    window,
+                    &format!("No table, view or function named {word} here."),
+                    true,
+                );
+            }
+            return;
+        };
+        let node = crate::tree::Node::Object {
+            server,
+            database,
+            schema: object.schema,
+            name: object.name,
+            kind: object.kind,
+        };
+        self.open_object(window, &node, "columns");
+    }
+
     fn set_script(&self, window: &AppWindow, text: &str) {
         let was_dirty = self.tab_dirty(self.active_tab.get());
         self.sql.replace(text.to_owned());
