@@ -111,6 +111,23 @@ makes a debug build re-read the files as you edit them.
 A `.sql` path given on the command line opens in its own Query tab, which is how "Open with"
 works from a file manager.
 
+## Docker
+
+The `Dockerfile` builds an image that runs Studio on the display of a Linux host:
+
+```
+docker build -t nusadb-studio .
+xhost +local:
+docker run --rm -e DISPLAY=$DISPLAY -v /tmp/.X11-unix:/tmp/.X11-unix \
+  -v nusadb-studio:/home/studio/.config/nusadb-studio --network host nusadb-studio
+```
+
+With `--network host` the saved `local` entry reaches a server published on the host at
+127.0.0.1:5678; without it, put Studio on the server container's Docker network and connect to
+the container's name. The `nusadb-studio` volume keeps the server list and the open tabs between
+runs. The container has no keychain, so it cannot remember passwords. Under Wayland, Studio
+draws through XWayland's `DISPLAY`. The image renders in software, so it needs no GPU.
+
 ## Packages
 
 `cargo build --release` gives an optimised, stripped binary. Each platform's packages are built
