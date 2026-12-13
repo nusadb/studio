@@ -1124,8 +1124,15 @@ fn noted(label: &str, value: &str, note: &str, mono: bool) -> Property {
     }
 }
 
-/// A first query for an object, ready to run or edit.
-fn starter_for(kind: ObjectKind, schema: &str, name: &str) -> String {
+/// A first query for an object, ready to run or edit. A routine whose details are read is
+/// called the way it is called (CALL for a procedure) with one NULL per parameter, each
+/// labelled with its name and type.
+fn starter_for(
+    kind: ObjectKind,
+    schema: &str,
+    name: &str,
+    info: Option<&crate::backend::ObjectInfo>,
+) -> String {
     let qualified = format!("{}.{}", quote_ident(schema), quote_ident(name));
     match kind {
         ObjectKind::Table | ObjectKind::View | ObjectKind::MaterializedView => {
@@ -1136,7 +1143,28 @@ fn starter_for(kind: ObjectKind, schema: &str, name: &str) -> String {
             "-- nextval() takes the next value: running this consumes one.\nSELECT nextval('{}');\n",
             name.replace('\'', "''")
         ),
-        ObjectKind::Function => format!("SELECT {qualified}(/* arguments */);\n"),
+        ObjectKind::Function => {
+            let detail = |label: &str| {
+                info.and_then(|i| i.details.iter().find(|(l, _)| l == label))
+                    .map(|(_, v)| v.as_str())
+            };
+            let verb = if detail("Kind") == Some("procedure") {
+                "CALL"
+            } else {
+                "SELECT"
+            };
+            match detail("Parameters") {
+                Some(params) if !params.trim().is_empty() => {
+                    let args: Vec<String> = params
+                        .split(", ")
+                        .map(|p| format!("    NULL /* {} */", p.trim()))
+                        .collect();
+                    format!("{verb} {qualified}(\n{}\n);\n", args.join(",\n"))
+                },
+                Some(_) => format!("{verb} {qualified}();\n"),
+                None => format!("{verb} {qualified}(/* arguments */);\n"),
+            }
+        },
     }
 }
 
@@ -1863,6 +1891,29 @@ mod tests {
         assert_eq!(json[0]["n"], 42);
         assert_eq!(json[0]["b"], true);
         assert!(json[0]["t"].is_null());
+    }
+
+    #[test]
+    fn a_routine_starts_as_the_call_it_takes() {
+        let mut info = crate::backend::ObjectInfo {
+            details: vec![
+                ("Kind".to_owned(), "procedure".to_owned()),
+                ("Parameters".to_owned(), "a int, OUT t int".to_owned()),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            super::starter_for(ObjectKind::Function, "s2", "po", Some(&info)),
+            "CALL \"s2\".\"po\"(\n    NULL /* a int */,\n    NULL /* OUT t int */\n);\n"
+        );
+        info.details = vec![
+            ("Kind".to_owned(), "function".to_owned()),
+            ("Parameters".to_owned(), String::new()),
+        ];
+        assert_eq!(
+            super::starter_for(ObjectKind::Function, "public", "now2", Some(&info)),
+            "SELECT \"public\".\"now2\"();\n"
+        );
     }
 }
 

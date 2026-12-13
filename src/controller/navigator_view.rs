@@ -888,7 +888,10 @@ impl Controller {
                 } = &node
                 {
                     self.set_target(*server, database);
-                    let sql = starter_for(*kind, schema, name);
+                    let sql = {
+                        let tree = self.tree.borrow();
+                        starter_for(*kind, schema, name, tree.info(&node.id()))
+                    };
                     self.new_tab(window, Some(name), &sql);
                     window.set_screen("workspace".into());
                     self.publish(window);

@@ -889,6 +889,38 @@ export component SettingsView inherits Rectangle {
 
                     PageTitle { text: "About"; }
 
+                    // The NusaDB mark and wordmark, as on the website.
+                    HorizontalLayout {
+                        alignment: start;
+                        spacing: 14px;
+                        padding-top: Metrics.s2;
+                        padding-bottom: Metrics.s4;
+
+                        Image {
+                            source: Theme.dark ? @image-url("../assets/brand/mark-dark.svg") : @image-url("../assets/brand/mark.svg");
+                            width: 52px;
+                            height: 52px;
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            spacing: 6px;
+
+                            Image {
+                                source: @image-url("../assets/brand/wordmark.svg");
+                                height: 24px;
+                                width: self.height * 5968 / 1168;
+                                colorize: Theme.dark ? Theme.foreground : Colors.transparent;
+                            }
+
+                            Text {
+                                text: "Studio, the desktop client for NusaDB";
+                                color: Theme.muted-fg;
+                                font-size: Metrics.text-sm;
+                            }
+                        }
+                    }
+
                     Row {
                         name: "NusaDB Studio " + root.version;
                         note: "NusaDB driver " + root.driver + ". Fonts: Inter and JetBrains Mono (SIL Open Font License).";

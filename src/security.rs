@@ -236,6 +236,10 @@ pub struct Security {
     pub rls_readable: bool,
     /// What could not be read, in words.
     pub notes: Vec<String>,
+    /// Grants the table matrix does not hold, one line each with its grantee: a privilege on
+    /// some columns of a table (`SELECT (email) on public.customers`) and `USAGE` or `CREATE`
+    /// on a schema. Read only (0.1.0-beta.22 on).
+    pub other_grants: Vec<(String, String)>,
 }
 
 impl Security {

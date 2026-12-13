@@ -59,17 +59,22 @@ pub fn object_ddl(kind: ObjectKind, schema: &str, name: &str, info: &ObjectInfo)
                     .unwrap_or_default()
             };
             let params = get("Parameters");
-            // NusaDB lists parameter names without their types; say so rather than hand out a
-            // statement that fails on its first line.
+            // A server older than 0.1.0-beta.21 lists parameter names without their types; say
+            // so rather than hand out a statement that fails on its first line.
             let untyped = params
                 .split(',')
                 .any(|p| !p.trim().is_empty() && !p.trim().contains(' '));
             let note = if untyped {
-                "-- NusaDB reports the parameter names only: add each one's type before running.\n"
+                "-- This server reports the parameter names only: add each one's type before running.\n"
             } else {
                 ""
             };
             match &info.definition {
+                // A procedure returns nothing; its OUT parameters are its result.
+                Some(body) if get("Kind") == "procedure" => format!(
+                    "{note}CREATE OR REPLACE PROCEDURE {qualified}({params})\nLANGUAGE {}\nAS $$\n{body}\n$$;\n",
+                    get("Language"),
+                ),
                 Some(body) => format!(
                     "{note}CREATE OR REPLACE FUNCTION {qualified}({params})\nRETURNS {}\nLANGUAGE {}\nAS $$\n{body}\n$$;\n",
                     get("Returns"),
@@ -131,7 +136,25 @@ fn table_ddl(qualified: &str, bare: &str, info: &ObjectInfo) -> String {
         };
         lines.push(format!("    CONSTRAINT {} {body}", quote_ident(&c.name)));
     }
-    let mut out = format!("CREATE TABLE {qualified} (\n{}\n);\n", lines.join(",\n"));
+    let split = info
+        .partition_key
+        .as_ref()
+        .map(|key| format!(" PARTITION BY {key}"))
+        .unwrap_or_default();
+    let mut out = format!(
+        "CREATE TABLE {qualified} (\n{}\n){split};\n",
+        lines.join(",\n")
+    );
+    // Each partition with its bound, when the server gives the bounds (0.1.0-beta.22 on).
+    for (partition, bound) in info.partitions.iter().filter(|(_, b)| !b.is_empty()) {
+        let name = match partition.split_once('.') {
+            Some((schema, table)) => format!("{}.{}", quote_ident(schema), quote_ident(table)),
+            None => quote_ident(partition),
+        };
+        out.push_str(&format!(
+            "CREATE TABLE {name} PARTITION OF {qualified} {bound};\n"
+        ));
+    }
 
     // Constraints create their own indexes (and the engine indexes foreign keys); only the
     // ones created on purpose need restating.
@@ -143,6 +166,13 @@ fn table_ddl(qualified: &str, bare: &str, info: &ObjectInfo) -> String {
                 .any(|c| c.kind == "FOREIGN KEY" && name.starts_with(&c.name))
     };
     let own: Vec<_> = info.indexes.iter().filter(|i| !backed(&i.name)).collect();
+    // The server's own statement for an index, when it gives one, is the index exactly.
+    let (exact, own): (Vec<_>, Vec<_>) = own.into_iter().partition(|i| i.definition.is_some());
+    for index in &exact {
+        if let Some(definition) = &index.definition {
+            out.push_str(&format!("\n{};", definition.trim_end_matches(';')));
+        }
+    }
     if !own.is_empty() {
         out.push_str(
             "\n-- Key columns as information_schema.statistics lists them; a partial WHERE,\n\
@@ -282,11 +312,15 @@ mod tests {
                     name: "orders_pkey".into(),
                     unique: true,
                     columns: vec!["id".into()],
+                    method: String::new(),
+                    definition: None,
                 },
                 IndexDef {
                     name: "ix_amount".into(),
                     unique: false,
                     columns: vec!["amount".into()],
+                    method: String::new(),
+                    definition: None,
                 },
             ],
             triggers: vec![TriggerDef {
@@ -353,11 +387,40 @@ mod tests {
             ("Parameters".into(), "x".into()),
         ];
         let ddl = object_ddl(ObjectKind::Function, "public", "inc", &info);
-        assert!(ddl.starts_with("-- NusaDB reports the parameter names only"));
+        assert!(ddl.starts_with("-- This server reports the parameter names only"));
         assert!(ddl.contains("FUNCTION \"public\".\"inc\"(x)\nRETURNS integer\nLANGUAGE sql"));
 
         info.details[2].1 = "x integer".into();
         let typed = object_ddl(ObjectKind::Function, "public", "inc", &info);
         assert!(typed.starts_with("CREATE OR REPLACE FUNCTION"));
+    }
+
+    #[test]
+    fn a_partitioned_table_comes_back_with_its_partitions() {
+        let info = ObjectInfo {
+            columns: vec![ColumnDef {
+                name: "d".into(),
+                data_type: "date".into(),
+                type_spec: "date".into(),
+                nullable: true,
+                default: None,
+                comment: None,
+            }],
+            partition_key: Some("RANGE (d)".into()),
+            partitions: vec![
+                (
+                    "s_2026".into(),
+                    "FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')".into(),
+                ),
+                ("s_rest".into(), "DEFAULT".into()),
+            ],
+            ..ObjectInfo::default()
+        };
+        let ddl = object_ddl(ObjectKind::Table, "public", "s", &info);
+        assert!(ddl.contains(") PARTITION BY RANGE (d);"));
+        assert!(ddl.contains(
+            "CREATE TABLE \"s_2026\" PARTITION OF \"public\".\"s\" FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');"
+        ));
+        assert!(ddl.contains("CREATE TABLE \"s_rest\" PARTITION OF \"public\".\"s\" DEFAULT;"));
     }
 }

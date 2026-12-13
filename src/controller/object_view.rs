@@ -288,21 +288,21 @@ pub(super) fn creating(node: &Node) -> Vec<&'static str> {
     match node {
         Node::Server(_) => vec![action::NEW_DATABASE],
         Node::Database { .. } => vec![action::NEW_SCHEMA],
-        // Materialized views and functions are only made in public: NusaDB does not take another
-        // schema on those statements yet.
+        // Materialized views are only made in public: NusaDB does not take another schema on
+        // that statement yet. Functions go in any schema from 0.1.0-beta.21 on.
         Node::Schema { schema, .. } if schema == "public" => vec![
             action::NEW_VIEW,
             action::NEW_MATVIEW,
             action::NEW_SEQUENCE,
             action::NEW_FUNCTION,
         ],
-        Node::Schema { .. } => vec![action::NEW_VIEW, action::NEW_SEQUENCE],
+        Node::Schema { .. } => vec![action::NEW_VIEW, action::NEW_SEQUENCE, action::NEW_FUNCTION],
         // A folder offers to make one more of what it holds.
         Node::Group { kind, schema, .. } => match kind {
             ObjectKind::View => vec![action::NEW_VIEW],
             ObjectKind::Sequence => vec![action::NEW_SEQUENCE],
             ObjectKind::MaterializedView if schema == "public" => vec![action::NEW_MATVIEW],
-            ObjectKind::Function if schema == "public" => vec![action::NEW_FUNCTION],
+            ObjectKind::Function => vec![action::NEW_FUNCTION],
             _ => Vec::new(),
         },
         // NusaDB renames tables and materialized views; views and sequences have no RENAME yet.
@@ -602,14 +602,25 @@ impl Controller {
                 "Truncate",
             )
         } else {
-            let Some(noun) = drop_noun(*kind) else {
+            let Some(mut noun) = drop_noun(*kind) else {
                 return;
             };
+            // Procedures sit with functions in the navigator but are dropped as what they are.
+            let procedure = self.tree.borrow().info(&node.id()).is_some_and(|i| {
+                i.details
+                    .iter()
+                    .any(|(l, v)| l == "Kind" && v == "procedure")
+            });
+            if procedure {
+                noun = "PROCEDURE";
+            }
             (
                 format!("DROP {noun} {target}"),
                 format!("Drop {name}?"),
                 if *kind == ObjectKind::Table {
                     "Removes the table and every row in it.".to_owned()
+                } else if procedure {
+                    "Removes the procedure.".to_owned()
                 } else {
                     format!("Removes the {}.", kind.noun().to_lowercase())
                 },

@@ -42,7 +42,7 @@ pub const PAPER: i32 = -3;
 
 /// The categorical palette, light theme. Index `i % 8` per series; also used by the SVG export.
 pub const PALETTE: [&str; MAX_SERIES] = [
-    "#2E3A9E", "#D97706", "#0E7490", "#BE185D", "#4D7C0F", "#7C3AED", "#B45309", "#475569",
+    "#1976D2", "#D97706", "#0E7490", "#BE185D", "#4D7C0F", "#7C3AED", "#B45309", "#0D47A1",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

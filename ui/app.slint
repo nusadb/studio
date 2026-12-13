@@ -281,6 +281,7 @@ export component AppWindow inherits Window {
     in property <int> sec-role-selected: -1;
     in property <string> sec-role-name;
     in property <bool> sec-role-pseudo;
+    in property <[string]> sec-other-grants;
     in property <bool> sec-role-new;
     in property <bool> sec-role-dropped;
     in property <[bool]> sec-flags;
@@ -1315,6 +1316,7 @@ export component AppWindow inherits Window {
                         role-selected: root.sec-role-selected;
                         role-name: root.sec-role-name;
                         role-pseudo: root.sec-role-pseudo;
+                        other-grants: root.sec-other-grants;
                         role-new: root.sec-role-new;
                         role-dropped: root.sec-role-dropped;
                         flags: root.sec-flags;

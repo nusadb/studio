@@ -169,6 +169,15 @@ impl DriverProbe {
                             reply(Err(message));
                             return;
                         }
+                        // The server holds a read-only connection to it too, so a function
+                        // that writes is refused even when the statement calling it only
+                        // reads. A server older than 0.1.0-beta.21 refuses the setting; the
+                        // check made before each statement still holds there.
+                        if params.read_only {
+                            let _ = conn
+                                .query("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY")
+                                .await;
+                        }
                         cancels
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner)
@@ -361,7 +370,8 @@ impl Backend for DriverProbe {
                         describe_triggers(conn, &key, &mut info).await;
                         describe_policies(conn, &key, &mut info).await;
                         info.referenced_by = referenced_by(conn, &key).await;
-                        describe_partitions(conn, &key[1], &mut info).await;
+                        describe_partitions(conn, &key, &mut info).await;
+                        describe_stats(conn, &key, &mut info).await;
                         info.used_by = used_by(conn, &object).await;
                         info.row_count = count_rows(conn, &object).await;
                     },
@@ -378,6 +388,7 @@ impl Backend for DriverProbe {
                         .and_then(|found| found.first().map(|r| cell(Some(r), 0)))
                         .filter(|d| !d.is_empty());
                         info.uses = uses(conn, &object, info.definition.as_deref()).await;
+                        info.uses.extend(routines_called(conn, &object).await);
                         info.used_by = used_by(conn, &object).await;
                     },
                     ObjectKind::MaterializedView => {
@@ -395,6 +406,7 @@ impl Backend for DriverProbe {
                             ),
                         }
                         info.uses = uses(conn, &object, info.definition.as_deref()).await;
+                        info.uses.extend(routines_called(conn, &object).await);
                         info.used_by = used_by(conn, &object).await;
                         describe_indexes(conn, &key, &mut info).await;
                     },
@@ -431,8 +443,10 @@ impl Backend for DriverProbe {
                         for row in &found {
                             info.details
                                 .push(("Kind".to_owned(), cell(Some(row), 0).to_lowercase()));
-                            info.details
-                                .push(("Returns".to_owned(), cell(Some(row), 1)));
+                            let returns = cell(Some(row), 1);
+                            if !returns.is_empty() {
+                                info.details.push(("Returns".to_owned(), returns));
+                            }
                             info.details
                                 .push(("Language".to_owned(), cell(Some(row), 2).to_lowercase()));
                         }
@@ -440,22 +454,15 @@ impl Backend for DriverProbe {
                             info.details
                                 .push(("Overloads".to_owned(), found.len().to_string()));
                         }
-                        match rows(
-                            conn,
-                            "SELECT param_names, body FROM nusadb_functions WHERE name = $1",
-                            &key[1..],
-                        )
-                        .await
-                        {
-                            Ok(found) => {
-                                if let Some(row) = found.first() {
-                                    let params = cell(Some(row), 0);
-                                    if !params.is_empty() {
-                                        info.details.push(("Parameters".to_owned(), params));
-                                    }
-                                    info.definition = Some(cell(Some(row), 1).trim().to_owned());
+                        info.used_by = routine_users(conn, &key, &object).await;
+                        match routine_source(conn, &key).await {
+                            Ok(Some((params, body))) => {
+                                if !params.is_empty() {
+                                    info.details.push(("Parameters".to_owned(), params));
                                 }
+                                info.definition = Some(body.trim().to_owned());
                             },
+                            Ok(None) => {},
                             Err(_) => info
                                 .notes
                                 .push("The body is visible to a superuser only.".to_owned()),
@@ -770,8 +777,178 @@ async fn describe_indexes(conn: &mut AsyncConnection, key: &[String; 2], info: &
                 name,
                 unique,
                 columns: vec![column],
+                method: String::new(),
+                definition: None,
             }),
         }
+    }
+    // From 0.1.0-beta.22 each index also comes with its method and the statement that makes it
+    // again, keys in order, expressions and WHERE included.
+    if let Ok(found) = rows(
+        conn,
+        "SELECT name, \"unique\", method, definition FROM nusadb_indexes \
+         WHERE schema = $1 AND \"table\" = $2",
+        key,
+    )
+    .await
+    {
+        for row in &found {
+            let [name, unique, method, definition] = [0, 1, 2, 3].map(|i| cell(Some(row), i));
+            let definition = (!definition.is_empty()).then_some(definition);
+            match info.indexes.iter_mut().find(|i| i.name == name) {
+                Some(index) => {
+                    index.method = method;
+                    index.definition = definition;
+                },
+                // An index on expressions alone has no key column to list in statistics: its
+                // keys are read from the statement instead.
+                None => info.indexes.push(IndexDef {
+                    name,
+                    unique: is_true(&unique),
+                    columns: definition
+                        .as_deref()
+                        .and_then(index_keys)
+                        .into_iter()
+                        .collect(),
+                    method,
+                    definition,
+                }),
+            }
+        }
+    }
+}
+
+/// The key list of a `CREATE INDEX … USING method (keys) …` statement: `lower(customer)`.
+fn index_keys(definition: &str) -> Option<String> {
+    let after = &definition[definition.find(" USING ")? + 7..];
+    let open = after.find('(')?;
+    let mut depth = 0;
+    for (i, c) in after[open..].char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(after[open + 1..open + i].to_owned());
+                }
+            },
+            _ => {},
+        }
+    }
+    None
+}
+
+/// Column and schema grants (0.1.0-beta.22 on). `column_privileges` also lists, for every
+/// column, a privilege granted on the whole table; those are already in the table matrix and are
+/// left out, so only grants made on some columns remain.
+async fn describe_other_grants(conn: &mut AsyncConnection, out: &mut Security) {
+    use std::collections::BTreeMap;
+    if let Ok(found) = rows(
+        conn,
+        "SELECT grantee, table_schema, table_name, column_name, privilege_type, is_grantable \
+         FROM information_schema.column_privileges",
+        &[],
+    )
+    .await
+    {
+        let mut by: BTreeMap<(String, String, String, String, bool), Vec<String>> = BTreeMap::new();
+        for row in &found {
+            let [grantee, schema, table, column, privilege, grantable] =
+                [0, 1, 2, 3, 4, 5].map(|i| cell(Some(row), i));
+            let on_table = crate::security::PRIVILEGES
+                .iter()
+                .position(|x| x.eq_ignore_ascii_case(&privilege))
+                .is_some_and(|p| {
+                    out.grants
+                        .contains_key(&(grantee.clone(), schema.clone(), table.clone(), p))
+                });
+            if !on_table {
+                by.entry((grantee, schema, table, privilege, grantable == "YES"))
+                    .or_default()
+                    .push(column);
+            }
+        }
+        for ((grantee, schema, table, privilege, grantable), columns) in by {
+            let option = if grantable { ", with grant option" } else { "" };
+            out.other_grants.push((
+                grantee,
+                format!(
+                    "{privilege} ({}) on {schema}.{table}{option}",
+                    columns.join(", ")
+                ),
+            ));
+        }
+    }
+    if let Ok(found) = rows(
+        conn,
+        "SELECT grantee, schema_name, privilege_type, is_grantable \
+         FROM information_schema.schema_privileges",
+        &[],
+    )
+    .await
+    {
+        for row in &found {
+            let [grantee, schema, privilege, grantable] = [0, 1, 2, 3].map(|i| cell(Some(row), i));
+            let option = if grantable == "YES" {
+                ", with grant option"
+            } else {
+                ""
+            };
+            out.other_grants
+                .push((grantee, format!("{privilege} on schema {schema}{option}")));
+        }
+    }
+}
+
+/// A table's or materialized view's estimated size, from `nusadb_table_stats` (0.1.0-beta.22 on).
+async fn describe_stats(conn: &mut AsyncConnection, key: &[String; 2], info: &mut ObjectInfo) {
+    let Ok(found) = rows(
+        conn,
+        "SELECT estimated_rows, analyzed_rows, size_bytes, changes_since_analyze \
+         FROM nusadb_table_stats WHERE schema = $1 AND \"table\" = $2",
+        key,
+    )
+    .await
+    else {
+        return;
+    };
+    let Some(row) = found.first() else {
+        return;
+    };
+    let [estimated, analyzed, size, changes] = [0, 1, 2, 3].map(|i| cell(Some(row), i));
+    let never = "not analyzed yet".to_owned();
+    info.stats = vec![
+        ("Estimated rows".to_owned(), estimated),
+        (
+            "Rows at last ANALYZE".to_owned(),
+            if analyzed.is_empty() {
+                never.clone()
+            } else {
+                analyzed
+            },
+        ),
+        (
+            "Size of live rows".to_owned(),
+            size.parse::<u64>().map_or(never, bytes),
+        ),
+        ("Changes since ANALYZE".to_owned(), changes),
+    ];
+}
+
+/// A byte count the way a person reads it: 8.0 KiB, 1.5 MiB.
+#[allow(clippy::cast_precision_loss)]
+fn bytes(n: u64) -> String {
+    const UNITS: [&str; 5] = ["bytes", "KiB", "MiB", "GiB", "TiB"];
+    let mut value = n as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{n} bytes")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
     }
 }
 
@@ -794,7 +971,7 @@ async fn describe_triggers(conn: &mut AsyncConnection, key: &[String; 2], info: 
                     for_each: cell(Some(r), 3),
                     condition: cell(Some(r), 4),
                     action: cell(Some(r), 5),
-                    enabled: cell(Some(r), 6) != "f",
+                    enabled: !is_false(&cell(Some(r), 6)),
                 })
                 .collect();
         },
@@ -825,7 +1002,7 @@ async fn describe_policies(conn: &mut AsyncConnection, key: &[String; 2], info: 
                     roles: cell(Some(r), 2),
                     using: cell(Some(r), 3),
                     check: cell(Some(r), 4),
-                    permissive: cell(Some(r), 5) != "f",
+                    permissive: !is_false(&cell(Some(r), 5)),
                 })
                 .collect();
         },
@@ -995,6 +1172,147 @@ async fn load_model(conn: &mut AsyncConnection) -> Result<crate::erd::Model, Str
         });
     }
     Ok(model)
+}
+
+/// A routine's parameters ("a int, b text") and body, from the catalogs a superuser reads. A
+/// server from 0.1.0-beta.21 on names each parameter's type and keeps a routine in its own
+/// schema; an older one has the names alone, every routine in public.
+async fn routine_source(
+    conn: &mut AsyncConnection,
+    key: &[String],
+) -> Result<Option<(String, String)>, String> {
+    let declared = declared_params(conn, key).await;
+    let typed = rows(
+        conn,
+        "SELECT param_names, body, param_types FROM nusadb_functions \
+         WHERE schema = $1 AND name = $2",
+        key,
+    )
+    .await;
+    match typed {
+        Ok(found) if !found.is_empty() => {
+            let row = found.first();
+            if let Some(params) = declared {
+                return Ok(Some((params, cell(row, 1))));
+            }
+            let names = cell(row, 0);
+            let types = framed(&cell(row, 2));
+            let params = names
+                .split(',')
+                .filter(|n| !n.is_empty())
+                .enumerate()
+                .map(|(i, name)| match types.get(i) {
+                    Some(ty) => format!("{name} {}", ty.to_lowercase()),
+                    None => name.to_owned(),
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Ok(Some((params, cell(row, 1))));
+        },
+        Ok(_) => {
+            // Not a function: a procedure, whose `params` hold each one's mode, name and type.
+            if let Ok(found) = rows(
+                conn,
+                "SELECT params, body FROM nusadb_procedures WHERE schema = $1 AND name = $2",
+                key,
+            )
+            .await
+                && let Some(row) = found.first()
+            {
+                let params = declared.unwrap_or_else(|| procedure_params(&cell(Some(row), 0)));
+                return Ok(Some((params, cell(Some(row), 1))));
+            }
+            return Ok(None);
+        },
+        Err(_) => {},
+    }
+    let found = rows(
+        conn,
+        "SELECT param_names, body FROM nusadb_functions WHERE name = $1",
+        &key[1..],
+    )
+    .await?;
+    Ok(found
+        .first()
+        .map(|row| (cell(Some(row), 0), cell(Some(row), 1))))
+}
+
+/// A routine's parameters as `information_schema.parameters` declares them (0.1.0-beta.22 on):
+/// mode, name and full type, `OUT total numeric(10,2)`. `None` when the view is missing, the
+/// routine has no rows there, or a parameter's type was not stored (an older release's routine).
+async fn declared_params(conn: &mut AsyncConnection, key: &[String]) -> Option<String> {
+    let found = rows(
+        conn,
+        "SELECT parameter_mode, parameter_name, data_type, character_maximum_length, \
+         numeric_precision, numeric_scale FROM information_schema.parameters \
+         WHERE specific_schema = $1 AND specific_name = $2 ORDER BY ordinal_position",
+        key,
+    )
+    .await
+    .ok()?;
+    if found.is_empty() {
+        return None;
+    }
+    let mut out = Vec::new();
+    for row in &found {
+        let [mode, name, data_type, length, precision, scale] =
+            [0, 1, 2, 3, 4, 5].map(|i| cell(Some(row), i));
+        if data_type.is_empty() {
+            return None;
+        }
+        let mode = match mode.as_str() {
+            "OUT" => "OUT ",
+            "INOUT" => "INOUT ",
+            _ => "",
+        };
+        out.push(format!(
+            "{mode}{name} {}",
+            type_spec(&data_type, &length, &precision, &scale)
+        ));
+    }
+    Some(out.join(", "))
+}
+
+/// One `<length>:<text>` piece from the front of a catalog list, and what follows it.
+fn take_framed(list: &str) -> Option<(&str, &str)> {
+    let (len, tail) = list.split_once(':')?;
+    let len = len.parse::<usize>().ok()?;
+    Some((tail.get(..len)?, tail.get(len..)?))
+}
+
+/// The pieces of a catalog list written as `<length>:<text>` one after another, as
+/// `nusadb_functions.param_types` holds them ("3:INT4:TEXT" is INT and TEXT).
+fn framed(list: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = list;
+    while let Some((piece, tail)) = take_framed(rest) {
+        out.push(piece.to_owned());
+        rest = tail;
+    }
+    out
+}
+
+/// A procedure's parameters from `nusadb_procedures.params`: each one a mode letter (`i`, `o`,
+/// `b` for INOUT) then its name and its type, each framed as `framed` reads them.
+fn procedure_params(list: &str) -> String {
+    let mut out = Vec::new();
+    let mut rest = list;
+    while let Some(mode) = rest.chars().next() {
+        let Some((name, tail)) = take_framed(&rest[mode.len_utf8()..]) else {
+            break;
+        };
+        let Some((ty, tail)) = take_framed(tail) else {
+            break;
+        };
+        let mode = match mode {
+            'o' => "OUT ",
+            'b' => "INOUT ",
+            _ => "",
+        };
+        out.push(format!("{mode}{name} {}", ty.to_lowercase()));
+        rest = tail;
+    }
+    out.join(", ")
 }
 
 /// Why a statement did not run on a read-only connection.
@@ -1503,7 +1821,7 @@ async fn load_security(conn: &mut AsyncConnection) -> Result<Security, String> {
     .await
     {
         Ok(found) => {
-            let on = |r: &Vec<Option<String>>, i| cell(Some(r), i) == "t";
+            let on = |r: &Vec<Option<String>>, i| is_true(&cell(Some(r), i));
             out.roles = found
                 .iter()
                 .map(|r| Role {
@@ -1594,6 +1912,7 @@ async fn load_security(conn: &mut AsyncConnection) -> Result<Security, String> {
             grant,
         );
     }
+    describe_other_grants(conn, &mut out).await;
 
     // Names that hold a grant or a membership but are not in the role list (a non-superuser
     // view, or a grant to PUBLIC) still need a row in the matrix.
@@ -1640,7 +1959,7 @@ async fn load_security(conn: &mut AsyncConnection) -> Result<Security, String> {
                     roles: cell(Some(r), 4).replace(',', ", "),
                     using: cell(Some(r), 5),
                     check: cell(Some(r), 6),
-                    permissive: cell(Some(r), 7) != "f",
+                    permissive: !is_false(&cell(Some(r), 7)),
                     original: Some(cell(Some(r), 2)),
                 })
                 .collect();
@@ -1757,8 +2076,32 @@ async fn referenced_by(conn: &mut AsyncConnection, key: &[String; 2]) -> Vec<Ref
     out
 }
 
-/// A partitioned table's key and partitions, from `nusadb_partitions`.
-async fn describe_partitions(conn: &mut AsyncConnection, name: &str, info: &mut ObjectInfo) {
+/// A partitioned table's key and partitions with their bounds, from `nusadb_table_partitions`
+/// (0.1.0-beta.22 on), else from the stored form in `nusadb_partitions`, which has no bounds.
+async fn describe_partitions(conn: &mut AsyncConnection, key: &[String; 2], info: &mut ObjectInfo) {
+    if let Ok(found) = rows(
+        conn,
+        "SELECT strategy, \"key\", schema, partition, bound FROM nusadb_table_partitions \
+         WHERE parent_schema = $1 AND parent = $2",
+        key,
+    )
+    .await
+    {
+        for row in &found {
+            let [strategy, by, schema, partition, bound] =
+                [0, 1, 2, 3, 4].map(|i| cell(Some(row), i));
+            info.partition_key = Some(format!("{strategy} ({by})"));
+            let name = if schema == key[0] {
+                partition
+            } else {
+                format!("{schema}.{partition}")
+            };
+            info.partitions.push((name, bound));
+        }
+        info.partitions.sort();
+        return;
+    }
+    let name = &key[1];
     let Ok(found) = rows(
         conn,
         "SELECT role, \"table\", aux, kind FROM nusadb_partitions",
@@ -1775,18 +2118,88 @@ async fn describe_partitions(conn: &mut AsyncConnection, name: &str, info: &mut 
             cell(Some(row), 2),
             cell(Some(row), 3),
         );
-        if role == "parent" && table == name {
+        if role == "parent" && &table == name {
             info.partition_key = Some(format!("{kind} ({aux})"));
-        } else if role == "part" && aux == name {
-            info.partitions.push(table);
+        } else if role == "part" && &aux == name {
+            info.partitions.push((table, String::new()));
         }
     }
     info.partitions.sort();
 }
 
-/// Views, materialized views and functions whose SQL names `object`.
+/// Rows of `information_schema.view_table_usage` (0.1.0-beta.22 on) as dependencies, each object
+/// told apart as a table, view or materialized view; `None` on an older server.
+async fn view_usage(
+    conn: &mut AsyncConnection,
+    sql: &str,
+    object: &DbObject,
+) -> Option<Vec<Dependency>> {
+    let found = rows(conn, sql, &[object.schema.clone(), object.name.clone()])
+        .await
+        .ok()?;
+    let pairs = |found: Vec<Vec<Option<String>>>| -> Vec<(String, String)> {
+        found
+            .iter()
+            .map(|r| (cell(Some(r), 0), cell(Some(r), 1)))
+            .collect()
+    };
+    let views = rows(
+        conn,
+        "SELECT table_schema, table_name FROM information_schema.views",
+        &[],
+    )
+    .await
+    .map(pairs)
+    .unwrap_or_default();
+    let matviews = rows(conn, "SELECT schema, name FROM nusadb_matviews", &[])
+        .await
+        .map(pairs)
+        .unwrap_or_default();
+    let mut out: Vec<Dependency> = found
+        .iter()
+        .map(|row| {
+            let (schema, name) = (cell(Some(row), 0), cell(Some(row), 1));
+            let pair = (schema.clone(), name.clone());
+            let kind = if views.contains(&pair) {
+                ObjectKind::View
+            } else if matviews.contains(&pair) {
+                ObjectKind::MaterializedView
+            } else {
+                ObjectKind::Table
+            };
+            Dependency {
+                kind,
+                schema,
+                name,
+                via: String::new(),
+            }
+        })
+        .collect();
+    out.sort_by(|a, b| (&a.schema, &a.name).cmp(&(&b.schema, &b.name)));
+    out.dedup();
+    Some(out)
+}
+
+/// Views, materialized views and functions whose SQL names `object`. From 0.1.0-beta.22 the
+/// views come exactly from `information_schema.view_table_usage`, in any schema; materialized
+/// views and function bodies are still found by name, since no catalog records what they read.
 async fn used_by(conn: &mut AsyncConnection, object: &DbObject) -> Vec<Dependency> {
-    let mut out = Vec::new();
+    let exact = view_usage(
+        conn,
+        "SELECT view_schema, view_name FROM information_schema.view_table_usage \
+         WHERE table_schema = $1 AND table_name = $2",
+        object,
+    )
+    .await;
+    let mut out: Vec<Dependency> = exact
+        .clone()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|d| Dependency {
+            kind: ObjectKind::View,
+            ..d
+        })
+        .collect();
     let sources = [
         (
             ObjectKind::View,
@@ -1802,6 +2215,9 @@ async fn used_by(conn: &mut AsyncConnection, object: &DbObject) -> Vec<Dependenc
         ),
     ];
     for (kind, sql) in sources {
+        if kind == ObjectKind::View && exact.is_some() {
+            continue;
+        }
         let Ok(found) = rows(conn, sql, &[]).await else {
             continue;
         };
@@ -1815,11 +2231,102 @@ async fn used_by(conn: &mut AsyncConnection, object: &DbObject) -> Vec<Dependenc
                     .iter()
                     .any(|d: &Dependency| d.kind == kind && d.name == name)
             {
-                out.push(Dependency { kind, name });
+                out.push(Dependency {
+                    kind,
+                    schema: object.schema.clone(),
+                    name,
+                    via: String::new(),
+                });
             }
         }
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+/// What calls a routine. A server from 0.1.0-beta.21 on records it in `nusadb_dependencies`:
+/// views and materialized views, and the defaults, checks, indexes, triggers and policies of
+/// tables, each listed under its table. An older server is read the way views are: by finding the
+/// routine's name in each definition.
+async fn routine_users(
+    conn: &mut AsyncConnection,
+    key: &[String],
+    object: &DbObject,
+) -> Vec<Dependency> {
+    let Ok(found) = rows(
+        conn,
+        "SELECT kind, schema, relation, name FROM nusadb_dependencies \
+         WHERE routine_schema = $1 AND routine_name = $2",
+        key,
+    )
+    .await
+    else {
+        return used_by(conn, object).await;
+    };
+    let mut out: Vec<Dependency> = found
+        .iter()
+        .map(|row| {
+            let [kind, schema, relation, name] = [0, 1, 2, 3].map(|i| cell(Some(row), i));
+            // A view's schema comes back empty (finding 41); views are made in public.
+            let schema = if schema.is_empty() {
+                "public".to_owned()
+            } else {
+                schema
+            };
+            match kind.as_str() {
+                "view" | "materialized view" => Dependency {
+                    kind: if kind == "view" {
+                        ObjectKind::View
+                    } else {
+                        ObjectKind::MaterializedView
+                    },
+                    schema,
+                    name,
+                    via: String::new(),
+                },
+                _ => Dependency {
+                    kind: ObjectKind::Table,
+                    schema,
+                    name: relation,
+                    via: format!("{kind} {name}"),
+                },
+            }
+        })
+        .collect();
+    out.sort_by(|a, b| a.name.cmp(&b.name).then(a.via.cmp(&b.via)));
+    out.dedup();
+    out
+}
+
+/// The functions a view's or materialized view's query calls, from `nusadb_dependencies` (0.1.0-beta.21
+/// on; nothing on an older server).
+async fn routines_called(conn: &mut AsyncConnection, object: &DbObject) -> Vec<Dependency> {
+    let kind = if object.kind == ObjectKind::View {
+        "view"
+    } else {
+        "materialized view"
+    };
+    let Ok(found) = rows(
+        conn,
+        "SELECT routine_schema, routine_name FROM nusadb_dependencies \
+         WHERE kind = $1 AND name = $2",
+        &[kind.to_owned(), object.name.clone()],
+    )
+    .await
+    else {
+        return Vec::new();
+    };
+    let mut out: Vec<Dependency> = found
+        .iter()
+        .map(|row| Dependency {
+            kind: ObjectKind::Function,
+            schema: cell(Some(row), 0),
+            name: cell(Some(row), 1),
+            via: String::new(),
+        })
+        .collect();
+    out.sort_by(|a, b| (&a.schema, &a.name).cmp(&(&b.schema, &b.name)));
+    out.dedup();
     out
 }
 
@@ -1829,6 +2336,17 @@ async fn uses(
     object: &DbObject,
     definition: Option<&str>,
 ) -> Vec<Dependency> {
+    if object.kind == ObjectKind::View
+        && let Some(found) = view_usage(
+            conn,
+            "SELECT table_schema, table_name FROM information_schema.view_table_usage \
+             WHERE view_schema = $1 AND view_name = $2",
+            object,
+        )
+        .await
+    {
+        return found;
+    }
     let Some(definition) = definition else {
         return Vec::new();
     };
@@ -1848,7 +2366,12 @@ async fn uses(
                 ObjectKind::Table
             };
             if name != object.name && mentions(definition, &name) {
-                out.push(Dependency { kind, name });
+                out.push(Dependency {
+                    kind,
+                    schema: object.schema.clone(),
+                    name,
+                    via: String::new(),
+                });
             }
         }
     }
@@ -1861,7 +2384,9 @@ async fn uses(
             {
                 out.push(Dependency {
                     kind: ObjectKind::MaterializedView,
+                    schema: object.schema.clone(),
                     name,
+                    via: String::new(),
                 });
             }
         }
@@ -1985,6 +2510,17 @@ fn type_spec(data_type: &str, length: &str, precision: &str, scale: &str) -> Str
         },
         other => other.to_owned(),
     }
+}
+
+/// A catalog flag that is set. Releases before 0.1.0-beta.22 give the `nusadb_*` flags as the
+/// text `t` / `f`; from then on they are BOOLEAN and read `true` / `false`.
+fn is_true(flag: &str) -> bool {
+    matches!(flag, "t" | "true" | "TRUE" | "YES")
+}
+
+/// A catalog flag that is cleared, in either form `is_true` reads.
+fn is_false(flag: &str) -> bool {
+    matches!(flag, "f" | "false" | "FALSE" | "NO")
 }
 
 /// Render one value for the grid; `None` is SQL `NULL`.
@@ -2157,6 +2693,40 @@ fn describe(error: &Error) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn catalog_flags_read_in_both_forms() {
+        assert!(super::is_true("t") && super::is_true("true"));
+        assert!(!super::is_true("f") && !super::is_true("false") && !super::is_true(""));
+        assert!(super::is_false("f") && super::is_false("false"));
+        assert!(!super::is_false("t") && !super::is_false(""));
+    }
+
+    #[test]
+    fn an_index_statement_gives_its_keys() {
+        assert_eq!(
+            super::index_keys(
+                "CREATE INDEX o_lower ON public.o USING btree (lower(customer)) WHERE (t > 1)"
+            )
+            .as_deref(),
+            Some("lower(customer)")
+        );
+        assert_eq!(super::index_keys("CREATE INDEX x ON t (a)"), None);
+    }
+
+    #[test]
+    fn catalog_lists_read_by_their_lengths() {
+        assert_eq!(super::framed("3:INT4:TEXT"), ["INT", "TEXT"]);
+        assert_eq!(
+            super::framed("9:VECTOR(3)13:NUMERIC(10,2)"),
+            ["VECTOR(3)", "NUMERIC(10,2)"]
+        );
+        assert!(super::framed("").is_empty());
+        assert_eq!(
+            super::procedure_params("i1:a3:INTo5:total7:NUMERIC"),
+            "a int, OUT total numeric"
+        );
+    }
+
     use super::*;
 
     /// Parameters pointing at a port nothing is listening on.

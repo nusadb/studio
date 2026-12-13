@@ -36,29 +36,34 @@ export component TopBar inherits Rectangle {
         spacing: Metrics.s2;
 
         // ── Identity ─────────────────────────────────────────────────────────
-        // A wordmark, not an app-icon tile: the window title already carries the name, so
-        // this only has to anchor the bar.
+        // The NusaDB mark and wordmark, then the product name. In the dark theme the mark takes
+        // its lighter pair of brand blues and the wordmark the text colour, so both stay legible.
         HorizontalLayout {
             horizontal-stretch: 0;
-            spacing: 6px;
+            spacing: 7px;
             padding-right: Metrics.s3;
 
             VerticalLayout {
                 alignment: center;
 
-                Icon {
-                    name: "database";
-                    tint: Theme.primary;
-                    size: 15px;
+                Image {
+                    source: Theme.dark ? @image-url("../assets/brand/mark-dark.svg") : @image-url("../assets/brand/mark.svg");
+                    width: 20px;
+                    height: 20px;
+                    image-rendering: smooth;
                 }
             }
 
-            Text {
-                text: "NusaDB";
-                color: Theme.foreground;
-                font-size: Metrics.text-md;
-                font-weight: 600;
-                vertical-alignment: center;
+            VerticalLayout {
+                alignment: center;
+
+                Image {
+                    source: @image-url("../assets/brand/wordmark.svg");
+                    height: 13px;
+                    width: self.height * 5968 / 1168;
+                    colorize: Theme.dark ? Theme.foreground : Colors.transparent;
+                    image-rendering: smooth;
+                }
             }
 
             Text {

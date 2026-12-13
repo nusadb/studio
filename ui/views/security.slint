@@ -248,6 +248,8 @@ export component SecurityView inherits Rectangle {
     in property <int> role-selected: -1;
     in property <string> role-name;
     in property <bool> role-pseudo;
+    // Column and schema grants of the selected role, one line each; read only.
+    in property <[string]> other-grants;
     in property <bool> role-new;
     in property <bool> role-dropped;
     // LOGIN, SUPERUSER, CREATEDB, CREATEROLE, INHERIT
@@ -673,6 +675,14 @@ export component SecurityView inherits Rectangle {
                         }
                     }
 
+                    Tab {
+                        label: "Column & schema grants  " + root.other-grants.length;
+                        active: root.role-tab == "other";
+                        picked => {
+                            root.role-tab = "other";
+                        }
+                    }
+
                     if !root.role-pseudo: Tab {
                         label: "Attributes";
                         active: root.role-tab == "attributes";
@@ -693,6 +703,46 @@ export component SecurityView inherits Rectangle {
                 Rectangle {
                     height: 1px;
                     background: Theme.border;
+                }
+
+                if root.role-tab == "other": ScrollView {
+                    vertical-stretch: 1;
+
+                    VerticalLayout {
+                        alignment: start;
+                        padding: Metrics.s3;
+                        spacing: Metrics.s1;
+
+                        if root.other-grants.length == 0: Text {
+                            text: "No grant on single columns or on schemas.";
+                            color: Theme.muted-fg;
+                            font-size: Metrics.text-sm;
+                        }
+
+                        for line in root.other-grants: Rectangle {
+                            height: 30px;
+                            border-radius: Metrics.radius-sm;
+                            background: Theme.card;
+
+                            Text {
+                                x: Metrics.s2;
+                                width: parent.width - 2 * Metrics.s2;
+                                text: line;
+                                color: Theme.foreground;
+                                font-size: Metrics.text-sm;
+                                font-family: Metrics.font-mono;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                        }
+
+                        Text {
+                            text: "Grant or revoke these in the Query editor: GRANT SELECT (col) ON table TO role, GRANT USAGE ON SCHEMA s TO role.";
+                            color: Theme.muted-fg;
+                            font-size: Metrics.text-xs;
+                            wrap: word-wrap;
+                        }
+                    }
                 }
 
                 // Attributes

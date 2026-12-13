@@ -73,6 +73,43 @@ impl Page {
     }
 }
 
+/// What the object reads and what reads or calls it, each with its schema and how.
+fn dependencies(schema: &str, info: &ObjectInfo) -> Page {
+    let rows: Vec<Vec<String>> = info
+        .uses
+        .iter()
+        .map(|d| (d, "uses"))
+        .chain(info.used_by.iter().map(|d| (d, "used by")))
+        .map(|(d, way)| {
+            let home = if d.schema.is_empty() {
+                schema
+            } else {
+                &d.schema
+            };
+            vec![
+                d.name.clone(),
+                d.kind.noun().to_owned(),
+                home.to_owned(),
+                way.to_owned(),
+                d.via.clone(),
+            ]
+        })
+        .collect();
+    Page::table(
+        "dependencies",
+        "Dependencies",
+        &[
+            ("Object", 200),
+            ("Kind", 140),
+            ("Schema", 120),
+            ("Direction", 100),
+            ("Through", 240),
+        ],
+        rows,
+        "Nothing found that it uses or that uses it.",
+    )
+}
+
 fn yes(flag: bool) -> String {
     if flag {
         "yes".to_owned()
@@ -101,6 +138,28 @@ pub fn pages(kind: ObjectKind, schema: &str, name: &str, info: &ObjectInfo) -> V
         out.push(indexes(info));
         out.push(triggers(info));
         out.push(policies(info));
+        if info.partition_key.is_some() {
+            out.push(partitions(info));
+        }
+        if !info.stats.is_empty() {
+            let rows = info
+                .stats
+                .iter()
+                .map(|(k, v)| vec![k.clone(), v.clone()])
+                .collect();
+            let mut page = Page::table(
+                "statistics",
+                "Statistics",
+                &[("Property", 220), ("Value", 300)],
+                rows,
+                "",
+            );
+            page.count = None;
+            page.note = "Estimates the server keeps, not a count taken now. The size counts the \
+                         live rows as stored at the last ANALYZE, without indexes."
+                .to_owned();
+            out.push(page);
+        }
     }
     if matches!(kind, ObjectKind::Sequence | ObjectKind::Function) {
         let rows: Vec<Vec<String>> = info
@@ -123,6 +182,13 @@ pub fn pages(kind: ObjectKind, schema: &str, name: &str, info: &ObjectInfo) -> V
         .filter(|d| kind == ObjectKind::Function && !d.trim().is_empty())
     {
         out.push(Page::code("definition", "Definition", definition.clone()));
+    }
+    if matches!(
+        kind,
+        ObjectKind::Function | ObjectKind::View | ObjectKind::MaterializedView
+    ) || (kind == ObjectKind::Table && !info.used_by.is_empty())
+    {
+        out.push(dependencies(schema, info));
     }
     if kind != ObjectKind::Function {
         out.push(Page::code(
@@ -249,6 +315,7 @@ fn constraints(info: &ObjectInfo) -> Page {
 }
 
 fn indexes(info: &ObjectInfo) -> Page {
+    let defined = info.indexes.iter().any(|i| i.definition.is_some());
     let rows = info
         .indexes
         .iter()
@@ -256,7 +323,7 @@ fn indexes(info: &ObjectInfo) -> Page {
             let backs = info.constraints.iter().find(|c| {
                 c.name == i.name || (c.kind == "FOREIGN KEY" && i.name.starts_with(&c.name))
             });
-            vec![
+            let mut row = vec![
                 i.name.clone(),
                 i.columns.join(", "),
                 yes(i.unique),
@@ -264,24 +331,50 @@ fn indexes(info: &ObjectInfo) -> Page {
                     || "created".to_owned(),
                     |c| format!("{} {}", c.kind.to_lowercase(), c.name),
                 ),
-            ]
+            ];
+            if defined {
+                row.push(i.method.clone());
+                row.push(i.definition.clone().unwrap_or_default());
+            }
+            row
         })
         .collect();
+    let mut headers = vec![
+        ("Name", 200),
+        ("Key columns", 200),
+        ("Unique", 70),
+        ("Origin", 200),
+    ];
+    if defined {
+        headers.push(("Method", 80));
+        headers.push(("Definition", 460));
+    }
+    let mut page = Page::table("indexes", "Indexes", &headers, rows, "No indexes.");
+    if !defined {
+        page.note = "This server's information_schema.statistics lists key columns only: a \
+                     partial WHERE, DESC order or expression key is not shown."
+            .to_owned();
+    }
+    page
+}
+
+/// A partitioned table's partitions with their bounds.
+fn partitions(info: &ObjectInfo) -> Page {
+    let rows = info
+        .partitions
+        .iter()
+        .map(|(name, bound)| vec![name.clone(), bound.clone()])
+        .collect();
     let mut page = Page::table(
-        "indexes",
-        "Indexes",
-        &[
-            ("Name", 220),
-            ("Key columns", 260),
-            ("Unique", 80),
-            ("Origin", 280),
-        ],
+        "partitions",
+        "Partitions",
+        &[("Partition", 240), ("Bound", 460)],
         rows,
-        "No indexes.",
+        "No partitions yet.",
     );
-    page.note = "NusaDB's information_schema.statistics lists key columns only: a partial WHERE, \
-                 DESC order or expression key is not shown."
-        .to_owned();
+    if let Some(key) = &info.partition_key {
+        page.note = format!("Partitioned by {key}.");
+    }
     page
 }
 
@@ -412,11 +505,15 @@ mod tests {
                     name: "orders_pkey".into(),
                     unique: true,
                     columns: vec!["id".into()],
+                    method: String::new(),
+                    definition: None,
                 },
                 IndexDef {
                     name: "ix_customer".into(),
                     unique: false,
                     columns: vec!["customer".into()],
+                    method: String::new(),
+                    definition: None,
                 },
             ],
             policies: vec![PolicyDef {
@@ -470,7 +567,7 @@ mod tests {
         };
         let pages = pages(ObjectKind::Function, "public", "add_one", &info);
         let ids: Vec<&str> = pages.iter().map(|p| p.id).collect();
-        assert_eq!(ids, ["overview", "definition"]);
+        assert_eq!(ids, ["overview", "definition", "dependencies"]);
         assert_eq!(pages[0].rows[0], vec!["Returns", "integer"]);
     }
 }

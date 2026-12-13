@@ -110,6 +110,11 @@ pub struct IndexDef {
     pub name: String,
     pub unique: bool,
     pub columns: Vec<String>,
+    /// `btree`, `hash`, `gin`, `hnsw` …; empty when the server does not say.
+    pub method: String,
+    /// The `CREATE INDEX` statement that makes it again, when the server gives it
+    /// (`nusadb_indexes`, 0.1.0-beta.22 on).
+    pub definition: Option<String>,
 }
 
 /// A trigger, as `nusadb_triggers` describes it.
@@ -164,9 +169,12 @@ pub struct ObjectInfo {
     pub used_by: Vec<Dependency>,
     /// Tables a view or materialized view reads.
     pub uses: Vec<Dependency>,
-    /// How a partitioned table is split (`range (d)`), and its partitions.
+    /// How a partitioned table is split (`RANGE (d)`), and its partitions with each one's bound
+    /// (`FOR VALUES FROM (0) TO (10)`; empty when the server does not say).
     pub partition_key: Option<String>,
-    pub partitions: Vec<String>,
+    pub partitions: Vec<(String, String)>,
+    /// A table's estimated rows and size, label and value, when the server keeps them.
+    pub stats: Vec<(String, String)>,
 }
 
 /// A foreign key elsewhere that points at the described table.
@@ -181,7 +189,12 @@ pub struct Reference {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Dependency {
     pub kind: ObjectKind,
+    /// The schema it lives in, which can differ from the object it relates to.
+    pub schema: String,
     pub name: String,
+    /// How it depends, when the object named is a table holding the dependent piece
+    /// ("column default a", "trigger t1"); empty for a whole object.
+    pub via: String,
 }
 
 /// What a database holds: its schemas, and the tables and views inside them.

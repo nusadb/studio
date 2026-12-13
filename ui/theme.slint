@@ -110,51 +110,56 @@ export global Theme {
     // property re-themes the whole window without touching any view.
     in-out property <bool> dark: false;
 
-    // The palette is Studio's own rather than a component-kit default: graphite neutrals with
-    // no blue cast (long sessions over a data grid are easier on a neutral ground), one NusaDB
-    // indigo accent used sparingly for "this is the action / this is selected", and status hues
-    // pulled toward the same lightness so none of them shouts. Secondary text is kept at
+    // The palette follows the NusaDB brand blues: navy #0D47A1, blue #2196F3, light #90CAF9 and
+    // pale #E3F2FD. Near-white neutrals with a faint blue cast for the chrome, a white grid (long
+    // sessions over data read best on a plain ground), one blue accent (#1976D2, the brand blue
+    // dark enough for white text) for "this is the action / this is selected", the pale blue
+    // behind selected rows, and status hues pulled toward the same lightness so none of them
+    // shouts. Secondary text is kept at
     // ≥ 4.5:1 against its surface in both themes — small grey text is most of a dense tool.
 
     // ── Surfaces ─────────────────────────────────────────────────────────────
     out property <color> background: dark ? #1A1B1E : #FFFFFF;
-    out property <color> card: dark ? #1F2023 : #F6F7F8;
+    out property <color> card: dark ? #1F2023 : #F6F9FC;
     out property <color> popover: dark ? #26282C : #FFFFFF;
-    out property <color> muted: dark ? #2A2C31 : #ECEEF0;
-    out property <color> secondary: dark ? #2A2C31 : #E9EBEE;
-    out property <color> accent: dark ? #33363C : #DFE2E6;
+    out property <color> muted: dark ? #2A2C31 : #EDF1F5;
+    out property <color> secondary: dark ? #2A2C31 : #EAEFF4;
+    out property <color> accent: dark ? #33363C : #EAF3FC;
     out property <color> input-bg: dark ? #151618 : #FFFFFF;
     out property <color> switch-bg: dark ? #3A3D44 : #C5C9CF;
     // Window chrome: top bar, activity rail, status bar.
-    out property <color> chrome: dark ? #141517 : #EEF0F2;
-    out property <color> sidebar: dark ? #18191C : #F4F5F6;
-    out property <color> sidebar-accent: dark ? #2A2C31 : #E4E7EA;
+    out property <color> chrome: dark ? #141517 : #F1F5F9;
+    out property <color> sidebar: dark ? #18191C : #F6F9FC;
+    out property <color> sidebar-accent: dark ? #1E3550 : #E3F2FD;
     // Alternate grid rows.
-    out property <color> zebra: dark ? #1D1E21 : #FAFAFB;
+    out property <color> zebra: dark ? #1D1E21 : #FAFCFE;
 
     // ── Content ──────────────────────────────────────────────────────────────
     out property <color> foreground: dark ? #DCDEE3 : #1E2125;
     out property <color> muted-fg: dark ? #8D929C : #5D636B;
     out property <color> sidebar-fg: dark ? #B4B8C0 : #3A3F46;
-    out property <color> accent-fg: dark ? #B3BCFF : #27318C;
-    out property <color> on-primary: dark ? #0F1433 : #FFFFFF;
+    out property <color> accent-fg: dark ? #90CAF9 : #0D47A1;
+    out property <color> on-primary: dark ? #0B2545 : #FFFFFF;
     // Line-number gutter in the SQL editor, and NULL in the grid.
     out property <color> gutter-fg: dark ? #5E626B : #A0A5AC;
 
     // ── Lines ────────────────────────────────────────────────────────────────
-    out property <color> border: dark ? #2E3036 : #D7DADF;
-    out property <color> sidebar-border: dark ? #26282C : #E1E3E7;
+    out property <color> border: dark ? #2E3036 : #D9E0E8;
+    out property <color> sidebar-border: dark ? #26282C : #E2E8EF;
 
     // ── Brand ────────────────────────────────────────────────────────────────
-    // NusaDB navy (#0F1433, the website's theme colour), lifted to an indigo that reads as
-    // an action colour: white text on it in light mode, navy text on it in dark mode.
-    out property <color> primary: dark ? #8E9BFF : #2E3A9E;
-    out property <color> brand-navy: #0F1433;
+    // The brand blue (#2196F3) taken one step darker to #1976D2 so white text on it reads
+    // (4.6:1) in the light theme; in the dark theme the light blue #90CAF9 with navy text on it.
+    out property <color> primary: dark ? #90CAF9 : #1976D2;
+    out property <color> brand-navy: #0D47A1;
+    out property <color> brand-blue: #2196F3;
+    out property <color> brand-light: #90CAF9;
+    out property <color> brand-pale: #E3F2FD;
     // Series colours for charts, kept apart in hue and close in weight (same order as
     // `chart::PALETTE`).
     out property <[color]> series: dark
-        ? [#8E9BFF, #F0A94B, #4FC3D9, #F07BB0, #9BCB5A, #B79CFF, #E0A46A, #9AA6B6]
-        : [#2E3A9E, #D97706, #0E7490, #BE185D, #4D7C0F, #7C3AED, #B45309, #475569];
+        ? [#90CAF9, #F0A94B, #4FC3D9, #F07BB0, #9BCB5A, #B79CFF, #E0A46A, #9AA6B6]
+        : [#1976D2, #D97706, #0E7490, #BE185D, #4D7C0F, #7C3AED, #B45309, #0D47A1];
 
     // ── Semantic status colours ──────────────────────────────────────────────
     out property <color> destructive: dark ? #E5675E : #C2413A;
@@ -174,7 +179,7 @@ export global Theme {
     out property <color> ent-database: dark ? #6CB4E0 : #1F6FA8;
     out property <color> ent-schema: dark ? #C9A86A : #8A6514;
     out property <color> ent-group: dark ? #8D929C : #5D636B;
-    out property <color> ent-table: dark ? #8E9BFF : #2E3A9E;
+    out property <color> ent-table: dark ? #90CAF9 : #1976D2;
     out property <color> ent-view: dark ? #B48EDC : #7444B0;
     out property <color> ent-index: dark ? #8D929C : #5D636B;
     out property <color> ent-sequence: dark ? #D9895B : #A8521A;

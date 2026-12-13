@@ -128,6 +128,7 @@ pub fn parts_of(kind: ObjectKind) -> &'static [&'static str] {
         ],
         ObjectKind::View => &["columns", "dependencies"],
         ObjectKind::MaterializedView => &["columns", "indexes", "dependencies"],
+        ObjectKind::Function => &["dependencies"],
         _ => &[],
     }
 }
@@ -392,8 +393,21 @@ impl Node {
             "partitions" => (ObjectKind::Table, item.clone()),
             "references" => (ObjectKind::Table, item.split('.').next()?.to_owned()),
             "dependencies" => {
-                let (tag, name) = item.split_once(':')?;
-                (kind_from_tag(tag)?, name.to_owned())
+                let mut parts = item.split(DEP_SEP);
+                let kind = kind_from_tag(parts.next()?)?;
+                let home = parts.next()?;
+                let name = parts.next()?;
+                return Some(Self::Object {
+                    server: *server,
+                    database: database.clone(),
+                    schema: if home.is_empty() {
+                        schema.clone()
+                    } else {
+                        home.to_owned()
+                    },
+                    name: name.to_owned(),
+                    kind,
+                });
             },
             _ => return None,
         };
@@ -406,6 +420,10 @@ impl Node {
         })
     }
 }
+
+/// Between the kind, schema, name and manner in a dependency's key: a character no name holds,
+/// and not `SEP`, which the key sits inside of in a node's id.
+const DEP_SEP: &str = "\u{1e}";
 
 /// The tag a kind is known by in ids and in the view (it also names the icon).
 #[must_use]
@@ -1364,8 +1382,12 @@ fn entries(info: &ObjectInfo, part: &str, column_types: bool) -> Vec<Entry> {
             .map(|d| (d, "uses"))
             .chain(info.used_by.iter().map(|d| (d, "used by")))
             .map(|(d, way)| Entry {
-                key: format!("{}:{}", kind_tag(d.kind), d.name),
-                label: d.name.clone(),
+                key: [kind_tag(d.kind), &d.schema, &d.name, &d.via].join(DEP_SEP),
+                label: if d.via.is_empty() {
+                    d.name.clone()
+                } else {
+                    format!("{} ({})", d.name, d.via)
+                },
                 icon: kind_tag(d.kind),
                 badge: way.to_owned(),
             })
@@ -1373,7 +1395,7 @@ fn entries(info: &ObjectInfo, part: &str, column_types: bool) -> Vec<Entry> {
         "partitions" => info
             .partitions
             .iter()
-            .map(|p| Entry {
+            .map(|(p, _)| Entry {
                 key: p.clone(),
                 label: p.clone(),
                 icon: "table",
@@ -1796,6 +1818,25 @@ mod tests {
         };
         assert_eq!(Node::parse(&item.id()), Some(item.clone()));
         assert!(matches!(item.stands_for(), Some(Node::Object { name, .. }) if name == "invoices"));
+    }
+
+    #[test]
+    fn a_dependency_in_another_schema_opens_there() {
+        let item = Node::Item {
+            server: 1,
+            database: "d".into(),
+            schema: "s2".into(),
+            kind: ObjectKind::Function,
+            name: "g".into(),
+            part: "dependencies".into(),
+            item: ["table", "public", "tdef", "trigger tg2"].join(DEP_SEP),
+        };
+        let back = Node::parse(&item.id()).expect("the id reads back");
+        assert!(matches!(
+            back.stands_for(),
+            Some(Node::Object { schema, name, kind: ObjectKind::Table, .. })
+                if schema == "public" && name == "tdef"
+        ));
     }
 
     #[test]

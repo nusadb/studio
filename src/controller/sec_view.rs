@@ -281,10 +281,17 @@ impl Controller {
         let current = edit.roles.iter().find(|r| r.name == sel);
         let before = loaded.roles.iter().find(|r| r.name == sel);
         window.set_sec_role_name(sel.as_str().into());
+        let other: Vec<SharedString> = loaded
+            .other_grants
+            .iter()
+            .filter(|(grantee, _)| *grantee == sel)
+            .map(|(_, line)| line.as_str().into())
+            .collect();
+        window.set_sec_other_grants(ModelRc::new(VecModel::from(other)));
         window.set_sec_role_pseudo(pseudo);
         window.set_sec_role_new(current.is_some_and(|r| !r.exists));
         window.set_sec_role_dropped(!pseudo && current.is_none() && before.is_some());
-        if pseudo && window.get_sec_role_tab() != "privileges" {
+        if pseudo && !matches!(window.get_sec_role_tab().as_str(), "privileges" | "other") {
             window.set_sec_role_tab("privileges".into());
         }
         let now_flags = current.or(before).map(flags).unwrap_or_default();
