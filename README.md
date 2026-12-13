@@ -113,14 +113,19 @@ works from a file manager.
 
 ## Docker
 
-The `Dockerfile` builds an image that runs Studio on the display of a Linux host:
+The image `nusadb/studio` on Docker Hub (amd64 and arm64) runs Studio on the display of a Linux
+host:
 
 ```
-docker build -t nusadb-studio .
 xhost +local:
 docker run --rm -e DISPLAY=$DISPLAY -v /tmp/.X11-unix:/tmp/.X11-unix \
-  -v nusadb-studio:/home/studio/.config/nusadb-studio --network host nusadb-studio
+  -v nusadb-studio:/home/studio/.config/nusadb-studio --network host nusadb/studio
 ```
+
+To build it from this repository instead, run `docker build -t nusadb-studio .` and use that name
+in the line above. Compiling Studio takes about 8 GB of memory, so Docker Desktop needs at least
+10 GB. The build cross-compiles, so `--platform linux/amd64` or `linux/arm64` builds at native
+speed on either kind of machine.
 
 With `--network host` the saved `local` entry reaches a server published on the host at
 127.0.0.1:5678; without it, put Studio on the server container's Docker network and connect to
