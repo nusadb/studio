@@ -227,11 +227,24 @@ impl Backend for DriverProbe {
         self.with_connection(target, reply, |conn| {
             Box::pin(async move {
                 let version = rows(conn, "SELECT version()", &[]).await?;
+                let user = rows(conn, "SELECT current_user", &[])
+                    .await
+                    .map(|r| cell(r.first(), 0))
+                    .unwrap_or_default();
                 let databases =
                     rows(conn, "SELECT name FROM nusadb_databases ORDER BY name", &[]).await?;
+                // Role attributes are a superuser catalog: reading it answers whether this role
+                // is one, since no other role may.
+                let superuser = match rows(conn, "SELECT 1 FROM nusadb_roles LIMIT 1", &[]).await {
+                    Ok(_) => Some(true),
+                    Err(e) if e.contains("42501") || e.contains("permission denied") => Some(false),
+                    Err(_) => None,
+                };
                 Ok(ServerInfo {
                     version: cell(version.first(), 0),
                     databases: databases.iter().map(|r| cell(Some(r), 0)).collect(),
+                    user,
+                    superuser,
                 })
             })
         });
@@ -372,6 +385,7 @@ impl Backend for DriverProbe {
                         info.referenced_by = referenced_by(conn, &key).await;
                         describe_partitions(conn, &key, &mut info).await;
                         describe_stats(conn, &key, &mut info).await;
+                        info.my_privileges = my_privileges(conn, &key).await;
                         info.used_by = used_by(conn, &object).await;
                         info.row_count = count_rows(conn, &object).await;
                     },
@@ -900,6 +914,44 @@ async fn describe_other_grants(conn: &mut AsyncConnection, out: &mut Security) {
     }
 }
 
+/// What the connected role may do with a table, from the grants that name it, `PUBLIC` or a
+/// role it belongs to. `None` when none do: then the role owns the table or is a superuser, or
+/// the server could not say, and the server itself decides.
+async fn my_privileges(conn: &mut AsyncConnection, key: &[String; 2]) -> Option<Vec<String>> {
+    let roles: Vec<String> = rows(
+        conn,
+        "SELECT role_name FROM information_schema.enabled_roles",
+        &[],
+    )
+    .await
+    .ok()?
+    .iter()
+    .map(|r| cell(Some(r), 0))
+    .collect();
+    let found = rows(
+        conn,
+        "SELECT grantee, privilege_type FROM information_schema.table_privileges \
+         WHERE table_schema = $1 AND table_name = $2",
+        key,
+    )
+    .await
+    .ok()?;
+    let mut mine: Vec<String> = found
+        .iter()
+        .filter(|r| {
+            let grantee = cell(Some(r), 0);
+            grantee.eq_ignore_ascii_case("public") || roles.contains(&grantee)
+        })
+        .map(|r| cell(Some(r), 1).to_uppercase())
+        .collect();
+    if mine.is_empty() {
+        return None;
+    }
+    mine.sort();
+    mine.dedup();
+    Some(mine)
+}
+
 /// A table's or materialized view's estimated size, from `nusadb_table_stats` (0.1.0-beta.22 on).
 async fn describe_stats(conn: &mut AsyncConnection, key: &[String; 2], info: &mut ObjectInfo) {
     let Ok(found) = rows(
@@ -937,7 +989,7 @@ async fn describe_stats(conn: &mut AsyncConnection, key: &[String; 2], info: &mu
 
 /// A byte count the way a person reads it: 8.0 KiB, 1.5 MiB.
 #[allow(clippy::cast_precision_loss)]
-fn bytes(n: u64) -> String {
+pub(crate) fn bytes(n: u64) -> String {
     const UNITS: [&str; 5] = ["bytes", "KiB", "MiB", "GiB", "TiB"];
     let mut value = n as f64;
     let mut unit = 0;
@@ -1321,8 +1373,8 @@ const READ_ONLY_REFUSAL: &str = "Not run: this connection is read-only (Edit ser
 /// Tables, columns, keys, indexes and views of the database, for schema compare.
 async fn load_snapshot(conn: &mut AsyncConnection) -> Result<crate::compare::Snapshot, String> {
     use crate::compare::{
-        SnapCheck, SnapColumn, SnapFk, SnapIndex, SnapKey, SnapSequence, SnapTable, SnapView,
-        Snapshot,
+        SnapCheck, SnapColumn, SnapFk, SnapIndex, SnapKey, SnapRoutine, SnapSequence, SnapTable,
+        SnapView, Snapshot,
     };
     let tables = rows(
         conn,
@@ -1382,6 +1434,43 @@ async fn load_snapshot(conn: &mut AsyncConnection) -> Result<crate::compare::Sna
         conn,
         "SELECT table_schema, table_name, view_definition FROM information_schema.views \
          WHERE table_schema <> 'information_schema'",
+        &[],
+    )
+    .await
+    .unwrap_or_default();
+    // Functions and procedures with their parameters (types from 0.1.0-beta.21 on).
+    let routines = rows(
+        conn,
+        "SELECT routine_schema, routine_name, routine_type, data_type, external_language, \
+         routine_definition FROM information_schema.routines \
+         WHERE routine_schema <> 'information_schema'",
+        &[],
+    )
+    .await
+    .unwrap_or_default();
+    let parameters = rows(
+        conn,
+        "SELECT specific_schema, specific_name, ordinal_position, parameter_mode, \
+         parameter_name, data_type, character_maximum_length, numeric_precision, \
+         numeric_scale FROM information_schema.parameters \
+         WHERE specific_schema <> 'information_schema'",
+        &[],
+    )
+    .await
+    .unwrap_or_default();
+    // Index definitions and partitions (0.1.0-beta.22 on); an older server has neither.
+    let index_defs = rows(
+        conn,
+        "SELECT schema, \"table\", name, \"unique\", definition, \"constraint\" \
+         FROM nusadb_indexes",
+        &[],
+    )
+    .await
+    .unwrap_or_default();
+    let partitions = rows(
+        conn,
+        "SELECT parent_schema, parent, schema, partition, strategy, key, bound \
+         FROM nusadb_table_partitions",
         &[],
     )
     .await
@@ -1514,7 +1603,44 @@ async fn load_snapshot(conn: &mut AsyncConnection) -> Result<crate::compare::Sna
                     unique,
                     columns: vec![column],
                     hnsw: None,
+                    definition: None,
                 }),
+            }
+        }
+        // The catalog's definitions keep DESC, expressions and WHERE; an expression index is
+        // only found here.
+        for r in index_defs
+            .iter()
+            .filter(|r| cell(Some(r), 0) == schema && cell(Some(r), 1) == name)
+            .filter(|r| cell(Some(r), 5).is_empty())
+        {
+            let (ix, definition) = (cell(Some(r), 2), cell(Some(r), 4));
+            if constraint_names.contains(&ix) || definition.is_empty() {
+                continue;
+            }
+            match table.indexes.iter_mut().find(|i| i.name == ix) {
+                Some(index) => index.definition = Some(definition),
+                None => table.indexes.push(SnapIndex {
+                    name: ix,
+                    unique: is_true(&cell(Some(r), 3)),
+                    columns: Vec::new(),
+                    hnsw: None,
+                    definition: Some(definition),
+                }),
+            }
+        }
+        for p in &partitions {
+            if cell(Some(p), 0) == schema && cell(Some(p), 1) == name {
+                let (strategy, key) = (cell(Some(p), 4), cell(Some(p), 5));
+                if !strategy.is_empty() && !key.is_empty() {
+                    table.partition_by = Some(format!("{strategy} ({key})"));
+                }
+            }
+            if cell(Some(p), 2) == schema && cell(Some(p), 3) == name {
+                let bound = cell(Some(p), 6);
+                if !bound.is_empty() {
+                    table.partition_of = Some((cell(Some(p), 0), cell(Some(p), 1), bound));
+                }
             }
         }
         snap.tables.push(table);
@@ -1532,6 +1658,48 @@ async fn load_snapshot(conn: &mut AsyncConnection) -> Result<crate::compare::Sna
                 .filter(|m| m != "9223372036854775807")
                 .unwrap_or_default(),
             cycle: cell(Some(q), 6) == "YES",
+        })
+        .collect();
+    snap.routines = routines
+        .iter()
+        .map(|r| {
+            let (schema, name) = (cell(Some(r), 0), cell(Some(r), 1));
+            let mut params: Vec<(i64, String)> = parameters
+                .iter()
+                .filter(|p| cell(Some(p), 0) == schema && cell(Some(p), 1) == name)
+                .map(|p| {
+                    let [mode, pname, data_type, length, precision, scale] =
+                        [3, 4, 5, 6, 7, 8].map(|i| cell(Some(p), i));
+                    let mode = match mode.as_str() {
+                        "OUT" => "OUT ",
+                        "INOUT" => "INOUT ",
+                        _ => "",
+                    };
+                    (
+                        cell(Some(p), 2).parse().unwrap_or(0),
+                        format!(
+                            "{mode}{pname} {}",
+                            type_spec(&data_type, &length, &precision, &scale)
+                        ),
+                    )
+                })
+                .collect();
+            params.sort();
+            SnapRoutine {
+                procedure: cell(Some(r), 2).eq_ignore_ascii_case("PROCEDURE"),
+                params: params
+                    .into_iter()
+                    .map(|(_, p)| p)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                returns: cell(Some(r), 3),
+                language: Some(cell(Some(r), 4))
+                    .filter(|l| !l.is_empty())
+                    .unwrap_or_else(|| "SQL".to_owned()),
+                body: cell(Some(r), 5),
+                schema,
+                name,
+            }
         })
         .collect();
     snap.views = views

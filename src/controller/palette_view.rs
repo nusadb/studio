@@ -1,5 +1,7 @@
 //! The command palette (Ctrl+K, or the search box in the top bar): every screen, action,
-//! setting category, server, database and loaded table by name.
+//! setting category, server, database, and every table, view, sequence and function of the
+//! connected servers by name. A database the navigator has not opened has its catalog loaded
+//! in the background when the palette is used, and the list grows as each one arrives.
 
 #[allow(clippy::wildcard_imports)]
 use super::*;
@@ -181,6 +183,7 @@ impl Controller {
 
     /// Fill the palette for `query`: at most 60 entries, the actions first.
     pub(super) fn palette_search(&self, window: &AppWindow, query: &str) {
+        self.palette_load_catalogs(window);
         let found: Vec<Entry> = self
             .palette_entries()
             .into_iter()
@@ -198,6 +201,28 @@ impl Controller {
         self.palette
             .replace(found.into_iter().map(|e| e.command).collect());
         window.set_palette_items(ModelRc::new(VecModel::from(items)));
+    }
+
+    /// Ask for the catalog of every database of a connected server that has none yet.
+    fn palette_load_catalogs(&self, window: &AppWindow) {
+        let wanted: Vec<Fetch> = {
+            let store = self.store.borrow();
+            let mut tree = self.tree.borrow_mut();
+            let mut out = Vec::new();
+            for p in store.all() {
+                let databases = tree
+                    .databases(p.id)
+                    .map(<[String]>::to_vec)
+                    .unwrap_or_default();
+                for db in databases {
+                    out.extend(tree.want_catalog(p.id, &db));
+                }
+            }
+            out
+        };
+        for fetch in wanted {
+            self.dispatch(window, fetch);
+        }
     }
 
     /// Run entry `index` of the last search.
@@ -247,7 +272,15 @@ impl Controller {
                 self.select_node(window, &node.id());
                 window.set_screen("workspace".into());
             },
-            Command::Object(node) => self.open_node(window, &node.id()),
+            Command::Object(node) => {
+                // Show where it lives: open the rows above it and pick it in the navigator.
+                let fetches = self.tree.borrow_mut().reveal(&node);
+                for fetch in fetches {
+                    self.dispatch(window, fetch);
+                }
+                self.select_node(window, &node.id());
+                self.open_node(window, &node.id());
+            },
             Command::OpenFavourite(name) => {
                 if let Some(f) = self.favourites().into_iter().find(|f| f.name == name) {
                     window.set_screen("workspace".into());

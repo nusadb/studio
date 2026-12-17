@@ -129,6 +129,20 @@ impl Controller {
         );
     }
 
+    /// The rows could not be read (no SELECT privilege, a bad filter, a lost connection): say
+    /// why, and show no rows rather than the ones read earlier, which may belong to another table
+    /// or to another filter.
+    fn data_failed(&self, window: &AppWindow, message: &str) {
+        self.data_result.replace(None);
+        if let Some(state) = self.data.borrow_mut().as_mut() {
+            state.total = None;
+        }
+        window.set_data_rows(ModelRc::new(VecModel::<GridRow>::default()));
+        window.set_data_columns(ModelRc::new(VecModel::<GridColumn>::default()));
+        window.set_data_error(message.into());
+        self.publish_data(window);
+    }
+
     pub(super) fn data_loaded(&self, window: &AppWindow, result: Result<RunReport, String>) {
         self.data_loading.set(false);
         // New rows: earlier edits no longer apply to them.
@@ -136,16 +150,14 @@ impl Controller {
         let report = match result {
             Ok(report) => report,
             Err(message) => {
-                window.set_data_error(message.into());
-                self.publish_data(window);
+                self.data_failed(window, &message);
                 return;
             },
         };
         if let Some(failed) = report.failure()
             && let StatementOutcome::Failed { message, .. } = &failed.outcome
         {
-            window.set_data_error(message.as_str().into());
-            self.publish_data(window);
+            self.data_failed(window, message);
             return;
         }
         let total = report.statements.first().and_then(|s| match &s.outcome {
@@ -404,6 +416,16 @@ impl Controller {
         let Some(Load::Ready(info)) = info.get(&node.id()) else {
             return Err("Loading table details…".to_owned());
         };
+        if let Some(mine) = &info.my_privileges
+            && !mine
+                .iter()
+                .any(|p| matches!(p.as_str(), "INSERT" | "UPDATE" | "DELETE"))
+        {
+            return Err(format!(
+                "Read-only: your role may only {} this table",
+                mine.join(", ")
+            ));
+        }
         let result = self.data_result.borrow();
         let result = result.as_ref().ok_or_else(String::new)?;
         let columns: Vec<edits::Column> = result

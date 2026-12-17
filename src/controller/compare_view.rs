@@ -836,6 +836,13 @@ impl Controller {
                     s.moves = plan
                         .iter()
                         .map(|p| match (p.exists, p.key.is_empty()) {
+                            (true, _) if p.parent.is_some() => (
+                                "exists",
+                                format!(
+                                    "a partition: its rows come with {}",
+                                    p.parent.as_deref().unwrap_or_default()
+                                ),
+                            ),
                             (false, _) => (
                                 "new",
                                 "created in the target, then every row copied".to_owned(),
@@ -1042,7 +1049,13 @@ impl Controller {
             {
                 let mut s = self.compare.borrow_mut();
                 s.moving = false;
-                let failed = s.moves.iter().filter(|m| m.0 == "failed").count();
+                // Only the tables of this run: an unticked one may still show an older failure.
+                let failed = s
+                    .plan
+                    .iter()
+                    .zip(&s.moves)
+                    .filter(|(p, m)| m.0 == "failed" && queue.iter().any(|q| q.name == p.name))
+                    .count();
                 s.log.push(format!(
                     "Done: {} row{} copied{}",
                     group_thousands(copied),
@@ -1077,6 +1090,20 @@ impl Controller {
         else {
             return;
         };
+        // Reading the parent reads its partitions' rows, and inserting there routes them back.
+        if let Some(parent) = table
+            .parent
+            .as_ref()
+            .filter(|p| queue.iter().any(|q| &q.name == *p))
+        {
+            self.transfer_mark(
+                &table.name,
+                "skipped",
+                format!("its rows come through the parent {parent}"),
+            );
+            self.transfer_copy(window, run, queue, i + 1, copied);
+            return;
+        }
         self.transfer_mark(&table.name, "running", "reading the rows".to_owned());
         self.compare_publish(window);
         let from_table = format!("{}.{}", quote_ident(&from), quote_ident(&table.name));

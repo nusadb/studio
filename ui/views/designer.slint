@@ -114,8 +114,11 @@ export component Designer inherits Rectangle {
     }
     callback add-fk();
     callback remove-fk(int);
-    // "columns" | "indexes"
+    // "columns" | "indexes" | "fks"
     in-out property <string> tab: "columns";
+    // Another table, or a fresh one, starts on its columns.
+    changed mode => { root.tab = "columns"; }
+    changed original-name => { root.tab = "columns"; }
     callback index-edited(int, string, string);
     callback index-unique(int, bool);
     callback add-index();
@@ -760,8 +763,8 @@ export component Designer inherits Rectangle {
 
                 Rectangle { width: Cols.grip; }
                 Heading { text: "NAME"; width: Cols.name; }
-                Heading { text: "COLUMNS"; width: 150px; }
-                Heading { text: "POINTS AT TABLE"; width: 160px; }
+                Heading { text: "COLUMNS"; width: 140px; }
+                Heading { text: "POINTS AT TABLE"; width: 150px; }
                 Heading { text: "ITS COLUMNS"; width: 130px; }
                 Heading { text: "ON DELETE"; width: 120px; }
                 Heading { text: "ON UPDATE"; width: 120px; }
@@ -773,7 +776,7 @@ export component Designer inherits Rectangle {
             vertical-stretch: 1;
             min-height: 80px;
             viewport-height: root.fks.length * 32px + 72px;
-            viewport-width: max(self.visible-width, Cols.grip + Cols.name + 680px + Cols.remove + 40px);
+            viewport-width: max(self.visible-width, Cols.grip + Cols.name + 660px + Cols.remove + Metrics.s1 + 4px);
 
             for fk[i] in root.fks: Rectangle {
                 x: 0;
@@ -809,7 +812,7 @@ export component Designer inherits Rectangle {
                     Rectangle { width: 6px; }
 
                     CellInput {
-                        width: 144px;
+                        width: 134px;
                         text: fk.columns;
                         placeholder: "customer_id";
                         edited(text) => { root.fk-edited(i, "columns", text); }
@@ -818,7 +821,7 @@ export component Designer inherits Rectangle {
                     Rectangle { width: 6px; }
 
                     CellInput {
-                        width: 154px;
+                        width: 144px;
                         text: fk.ref-table;
                         placeholder: "customers";
                         edited(text) => { root.fk-edited(i, "ref_table", text); }

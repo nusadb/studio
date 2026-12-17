@@ -135,7 +135,10 @@ component TreeItem inherits Rectangle {
                     height: parent.height;
                     text: root.glyph;
                     color: root.tint;
-                    font-size: 8px;
+                    // An icon, not text: three characters drawn inside the 18px icon box,
+                    // drawn a little tighter so "123" keeps clear of the column name.
+                    font-size: 9px;
+                    letter-spacing: -0.5px;
                     font-weight: 700;
                     font-family: Metrics.font-mono;
                     horizontal-alignment: center;
@@ -191,6 +194,17 @@ export component ObjectTree inherits Rectangle {
     in property <[TreeRow]> rows;
     in property <string> selected-id;
     in property <int> selected-index: -1;
+    // A row picked from elsewhere (Ctrl+K, the keyboard) is scrolled into view.
+    changed selected-index => {
+        if (root.selected-index >= 0) {
+            let top = 2px + root.selected-index * Metrics.tree-row-h;
+            if (top + list.viewport-y < 0) {
+                list.viewport-y = -top;
+            } else if (top + Metrics.tree-row-h + list.viewport-y > list.visible-height) {
+                list.viewport-y = list.visible-height - top - Metrics.tree-row-h;
+            }
+        }
+    }
     in-out property <string> filter;
     callback select(string);
     // Arrow keys and Enter while the tree has focus: "up" | "down" | "left" | "right" | "enter".

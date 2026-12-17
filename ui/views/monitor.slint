@@ -38,7 +38,7 @@ component Tile inherits Rectangle {
             Text {
                 text: root.tile.value;
                 color: root.tile.alert ? Theme.destructive : Theme.foreground;
-                font-size: 22px;
+                font-size: Metrics.text-2xl;
                 font-weight: 600;
                 font-family: Metrics.font-mono;
             }
@@ -54,7 +54,7 @@ component Tile inherits Rectangle {
         Text {
             text: root.tile.sub;
             color: Theme.muted-fg;
-            font-size: 10px;
+            font-size: Metrics.text-xs;
             overflow: elide;
         }
 
@@ -82,7 +82,7 @@ component Tile inherits Rectangle {
             if root.tile.path == "": Text {
                 text: "collecting…";
                 color: Theme.gutter-fg;
-                font-size: 10px;
+                font-size: Metrics.text-xs;
                 vertical-alignment: center;
             }
         }
@@ -340,7 +340,7 @@ export component MonitorView inherits Rectangle {
                     Text {
                         text: "click a server to watch it below";
                         color: Theme.gutter-fg;
-                        font-size: 10px;
+                        font-size: Metrics.text-xs;
                         vertical-alignment: center;
                         horizontal-alignment: right;
                         overflow: elide;
@@ -516,7 +516,7 @@ export component MonitorView inherits Rectangle {
                                 text: root.stale ? "unreachable" : root.paused ? "paused"
                                     : "live · every " + ["1", "2", "5", "10", "30"][MonitorStore.interval] + " s";
                                 color: root.stale ? Theme.destructive : root.paused ? Theme.muted-fg : Theme.success;
-                                font-size: 10px;
+                                font-size: Metrics.text-xs;
                             }
                         }
                     }
@@ -524,7 +524,7 @@ export component MonitorView inherits Rectangle {
                     Text {
                         text: root.updated;
                         color: root.stale ? Theme.destructive : Theme.gutter-fg;
-                        font-size: 10px;
+                        font-size: Metrics.text-xs;
                         vertical-alignment: center;
                         overflow: elide;
                     }
@@ -706,7 +706,7 @@ export component MonitorView inherits Rectangle {
                                     Text {
                                         text: MonitorStore.chart-top;
                                         color: Theme.muted-fg;
-                                        font-size: 10px;
+                                        font-size: Metrics.text-xs;
                                         font-family: Metrics.font-mono;
                                         horizontal-alignment: right;
                                     }
@@ -716,7 +716,7 @@ export component MonitorView inherits Rectangle {
                                     Text {
                                         text: MonitorStore.chart-mid;
                                         color: Theme.muted-fg;
-                                        font-size: 10px;
+                                        font-size: Metrics.text-xs;
                                         font-family: Metrics.font-mono;
                                         horizontal-alignment: right;
                                     }
@@ -726,7 +726,7 @@ export component MonitorView inherits Rectangle {
                                     Text {
                                         text: "0";
                                         color: Theme.muted-fg;
-                                        font-size: 10px;
+                                        font-size: Metrics.text-xs;
                                         font-family: Metrics.font-mono;
                                         horizontal-alignment: right;
                                     }
@@ -853,7 +853,7 @@ export component MonitorView inherits Rectangle {
                                 Text {
                                     text: "-" + ["1 min", "5 min", "15 min", "60 min"][MonitorStore.window];
                                     color: Theme.muted-fg;
-                                    font-size: 10px;
+                                    font-size: Metrics.text-xs;
                                     horizontal-stretch: 0;
                                 }
 
@@ -869,7 +869,7 @@ export component MonitorView inherits Rectangle {
                                 Text {
                                     text: "now";
                                     color: Theme.muted-fg;
-                                    font-size: 10px;
+                                    font-size: Metrics.text-xs;
                                     horizontal-stretch: 0;
                                 }
                             }
@@ -877,7 +877,7 @@ export component MonitorView inherits Rectangle {
                             Text {
                                 text: "Kept while the Monitor is open, up to 60 minutes. The server keeps no history of its own.";
                                 color: Theme.gutter-fg;
-                                font-size: 10px;
+                                font-size: Metrics.text-xs;
                             }
                         }
                     }

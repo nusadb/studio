@@ -12,7 +12,7 @@ use crate::backend::{ObjectInfo, ObjectKind, quote_ident};
 pub fn object_ddl(kind: ObjectKind, schema: &str, name: &str, info: &ObjectInfo) -> String {
     let qualified = format!("{}.{}", quote_ident(schema), quote_ident(name));
     match kind {
-        ObjectKind::Table => table_ddl(&qualified, &quote_ident(name), info),
+        ObjectKind::Table => table_ddl(schema, &qualified, &quote_ident(name), info),
         ObjectKind::View => match &info.definition {
             Some(def) => format!("CREATE VIEW {qualified} AS\n{def};\n"),
             None => {
@@ -61,8 +61,8 @@ pub fn object_ddl(kind: ObjectKind, schema: &str, name: &str, info: &ObjectInfo)
             let params = get("Parameters");
             // A server older than 0.1.0-beta.21 lists parameter names without their types; say
             // so rather than hand out a statement that fails on its first line.
-            let untyped = params
-                .split(',')
+            let untyped = top_level(&params)
+                .iter()
                 .any(|p| !p.trim().is_empty() && !p.trim().contains(' '));
             let note = if untyped {
                 "-- This server reports the parameter names only: add each one's type before running.\n"
@@ -86,7 +86,7 @@ pub fn object_ddl(kind: ObjectKind, schema: &str, name: &str, info: &ObjectInfo)
     }
 }
 
-fn table_ddl(qualified: &str, bare: &str, info: &ObjectInfo) -> String {
+fn table_ddl(schema: &str, qualified: &str, bare: &str, info: &ObjectInfo) -> String {
     let mut lines: Vec<String> = info
         .columns
         .iter()
@@ -149,7 +149,8 @@ fn table_ddl(qualified: &str, bare: &str, info: &ObjectInfo) -> String {
     for (partition, bound) in info.partitions.iter().filter(|(_, b)| !b.is_empty()) {
         let name = match partition.split_once('.') {
             Some((schema, table)) => format!("{}.{}", quote_ident(schema), quote_ident(table)),
-            None => quote_ident(partition),
+            // A partition named without a schema is in its parent's.
+            None => format!("{}.{}", quote_ident(schema), quote_ident(partition)),
         };
         out.push_str(&format!(
             "CREATE TABLE {name} PARTITION OF {qualified} {bound};\n"
@@ -255,6 +256,24 @@ fn table_ddl(qualified: &str, bare: &str, info: &ObjectInfo) -> String {
         }
     }
     out.push('\n');
+    out
+}
+
+/// `params` split at its top-level commas: `numeric(10,2)` stays one piece.
+fn top_level(params: &str) -> Vec<&str> {
+    let (mut out, mut depth, mut start) = (Vec::new(), 0usize, 0);
+    for (i, ch) in params.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                out.push(&params[start..i]);
+                start = i + 1;
+            },
+            _ => {},
+        }
+    }
+    out.push(&params[start..]);
     out
 }
 
@@ -419,8 +438,20 @@ mod tests {
         let ddl = object_ddl(ObjectKind::Table, "public", "s", &info);
         assert!(ddl.contains(") PARTITION BY RANGE (d);"));
         assert!(ddl.contains(
-            "CREATE TABLE \"s_2026\" PARTITION OF \"public\".\"s\" FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');"
+            "CREATE TABLE \"public\".\"s_2026\" PARTITION OF \"public\".\"s\" FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');"
         ));
-        assert!(ddl.contains("CREATE TABLE \"s_rest\" PARTITION OF \"public\".\"s\" DEFAULT;"));
+        assert!(
+            ddl.contains(
+                "CREATE TABLE \"public\".\"s_rest\" PARTITION OF \"public\".\"s\" DEFAULT;"
+            )
+        );
+    }
+
+    #[test]
+    fn a_type_with_a_comma_is_not_taken_for_a_missing_type() {
+        assert_eq!(
+            top_level("x vector(3), y numeric(10,2), z date"),
+            ["x vector(3)", " y numeric(10,2)", " z date"]
+        );
     }
 }

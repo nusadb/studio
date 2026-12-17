@@ -8,7 +8,7 @@ export component Badge inherits Rectangle {
     in property <string> label;
     in property <color> tone: Theme.muted-fg;
 
-    height: 17px;
+    height: 18px;
     horizontal-stretch: 0;
     border-radius: Metrics.radius-sm;
     background: root.tone.with-alpha(0.14);
@@ -20,7 +20,7 @@ export component Badge inherits Rectangle {
         Text {
             text: root.label;
             color: root.tone;
-            font-size: 10px;
+            font-size: Metrics.text-xs;
             font-weight: 600;
             letter-spacing: 0.3px;
             vertical-alignment: center;

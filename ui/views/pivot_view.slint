@@ -1,6 +1,6 @@
 import { Theme, Metrics } from "../theme.slint";
 import { PivotStore } from "../stores.slint";
-import { Select, Pill } from "../components/select.slint";
+import { Select } from "../components/select.slint";
 import { AppButton } from "../components/app_button.slint";
 import { ResultGrid } from "../components/result_grid.slint";
 
@@ -15,6 +15,7 @@ component Label inherits Text {
 // it on every row.
 export component PivotView inherits Rectangle {
     background: Theme.background;
+    property <[string]> aggs: ["sum", "avg", "min", "max", "count"];
 
     VerticalLayout {
         Rectangle {
@@ -89,18 +90,18 @@ export component PivotView inherits Rectangle {
                     }
                 }
 
-                if PivotStore.value >= 0: HorizontalLayout {
-                    spacing: 4px;
+                // One dropdown rather than a pill per function keeps the bar inside the window.
+                if PivotStore.value >= 0: VerticalLayout {
+                    alignment: center;
 
-                    for a in ["sum", "avg", "min", "max", "count"]: VerticalLayout {
-                        alignment: center;
-
-                        Pill {
-                            label: a;
-                            on: PivotStore.agg == a;
-                            picked => {
-                                PivotStore.set("agg", -1, a);
-                            }
+                    Select {
+                        width: 84px;
+                        options: root.aggs;
+                        selected: PivotStore.agg == "avg" ? 1 : PivotStore.agg == "min" ? 2
+                            : PivotStore.agg == "max" ? 3 : PivotStore.agg == "count" ? 4 : 0;
+                        mono: true;
+                        picked(i) => {
+                            PivotStore.set("agg", -1, root.aggs[i]);
                         }
                     }
                 }

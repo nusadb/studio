@@ -36,11 +36,9 @@ export component TopBar inherits Rectangle {
         spacing: Metrics.s2;
 
         // ── Identity ─────────────────────────────────────────────────────────
-        // The NusaDB mark and wordmark, then the product name. In the dark theme the mark takes
-        // its lighter pair of brand blues and the wordmark the text colour, so both stay legible.
+        // The NusaDB mark alone. In the dark theme it takes its lighter pair of brand blues.
         HorizontalLayout {
             horizontal-stretch: 0;
-            spacing: 7px;
             padding-right: Metrics.s3;
 
             VerticalLayout {
@@ -52,25 +50,6 @@ export component TopBar inherits Rectangle {
                     height: 20px;
                     image-rendering: smooth;
                 }
-            }
-
-            VerticalLayout {
-                alignment: center;
-
-                Image {
-                    source: @image-url("../assets/brand/wordmark.svg");
-                    height: 13px;
-                    width: self.height * 5968 / 1168;
-                    colorize: Theme.dark ? Theme.foreground : Colors.transparent;
-                    image-rendering: smooth;
-                }
-            }
-
-            Text {
-                text: "Studio";
-                color: Theme.muted-fg;
-                font-size: Metrics.text-md;
-                vertical-alignment: center;
             }
         }
 
@@ -94,7 +73,7 @@ export component TopBar inherits Rectangle {
                     Text {
                         text: "PRODUCTION";
                         color: Theme.env-prod;
-                        font-size: 10px;
+                        font-size: Metrics.text-xs;
                         font-weight: 600;
                         letter-spacing: 0.4px;
                         vertical-alignment: center;
@@ -107,7 +86,7 @@ export component TopBar inherits Rectangle {
     }
 
     // ── Command palette ──────────────────────────────────────────────────────
-    // Centred on the window, not on the space the wordmark leaves.
+    // Centred on the window, not on the space the mark leaves.
     VerticalLayout {
         x: (root.width - 260px) / 2;
         width: 260px;

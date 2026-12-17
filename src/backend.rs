@@ -87,6 +87,11 @@ pub struct ServerInfo {
     /// `version()` — e.g. `NusaDB 0.1.0`.
     pub version: String,
     pub databases: Vec<String>,
+    /// The role the session signed in as.
+    pub user: String,
+    /// Whether that role is a superuser. Only a superuser may read the `nusadb_*` catalogs, so
+    /// reading one answers it; `None` when the server gave neither answer.
+    pub superuser: Option<bool>,
 }
 
 /// A table constraint, with its columns in key order.
@@ -175,6 +180,10 @@ pub struct ObjectInfo {
     pub partitions: Vec<(String, String)>,
     /// A table's estimated rows and size, label and value, when the server keeps them.
     pub stats: Vec<(String, String)>,
+    /// The table privileges (`SELECT`, `INSERT` …) granted to the connected role, to `PUBLIC`
+    /// or to a role it belongs to; `None` when no grant on the table names any of them, as for
+    /// the table's owner or a superuser, whose rights no catalog lists.
+    pub my_privileges: Option<Vec<String>>,
 }
 
 /// A foreign key elsewhere that points at the described table.

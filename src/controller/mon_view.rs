@@ -38,6 +38,14 @@ const SETTINGS: [&str; 12] = [
     "idle_in_transaction_session_timeout",
     "work_mem",
 ];
+/// A setting the server gives as a bare byte count (`841327411B`), with its size beside it.
+fn readable(value: &str) -> String {
+    match value.strip_suffix('B').and_then(|n| n.parse::<u64>().ok()) {
+        Some(n) if n >= 1024 => format!("{} ({value})", crate::driver::bytes(n)),
+        _ => value.to_owned(),
+    }
+}
+
 /// Errors above this share of statements make the health strip a warning.
 const ERROR_SHARE_ALERT: f64 = 5.0;
 
@@ -418,9 +426,11 @@ impl Controller {
                         |r| format!("{}/s", metrics::per_second(r.errors)),
                     );
                     f.note = if notes.is_empty() {
+                        // The endpoint lists the databases open at the moment, not every one.
+                        let open = snap.databases.len();
                         format!(
-                            "{} databases · {} statements since start",
-                            snap.databases.len(),
+                            "{open} database{} open · {} statements",
+                            if open == 1 { "" } else { "s" },
                             whole(snap.queries_total)
                         )
                     } else {
@@ -628,7 +638,7 @@ impl Controller {
                                 .filter(|v| !v.is_empty())
                                 .map(|v| MonSetting {
                                     name: (*name).into(),
-                                    value: v.into(),
+                                    value: readable(&v).into(),
                                 }),
                             StatementOutcome::Failed { .. } => None,
                         })
@@ -1214,7 +1224,7 @@ impl Controller {
 
 #[cfg(test)]
 mod tests {
-    use super::fleet_matches;
+    use super::{fleet_matches, readable};
 
     #[test]
     fn the_overview_filter_reads_text_environment_and_trouble() {
@@ -1236,5 +1246,12 @@ mod tests {
             !fleet_matches(f, "prod", "none", "", "", true),
             "no endpoint is no trouble"
         );
+    }
+
+    #[test]
+    fn a_byte_count_setting_shows_its_size() {
+        assert_eq!(readable("841327411B"), "802.4 MiB (841327411B)");
+        assert_eq!(readable("UTF8"), "UTF8");
+        assert_eq!(readable("0"), "0");
     }
 }

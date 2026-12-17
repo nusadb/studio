@@ -253,11 +253,14 @@ impl Controller {
                     if out == 1 { "" } else { "s" }
                 )
             },
-            None => format!(
-                "{} tables · {} foreign keys",
-                model.tables.len(),
-                model.foreign_keys.len()
-            ),
+            None => {
+                let (tables, keys) = (model.tables.len(), model.foreign_keys.len());
+                format!(
+                    "{tables} table{} · {keys} foreign key{}",
+                    if tables == 1 { "" } else { "s" },
+                    if keys == 1 { "" } else { "s" }
+                )
+            },
         };
         window.set_erd_summary(summary.into());
     }

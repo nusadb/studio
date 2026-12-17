@@ -508,6 +508,11 @@ impl Controller {
                         on_ui(&weak, move |c, w| {
                             c.tree.borrow_mut().set_catalog(server, &database, result);
                             c.publish(w);
+                            // An open palette lists this database's objects now too.
+                            let palette = w.global::<crate::ui::PaletteStore>();
+                            if palette.get_open() {
+                                c.palette_search(w, palette.get_query().as_str());
+                            }
                         });
                     }),
                 );
@@ -570,7 +575,14 @@ impl Controller {
                 let facts = vec![
                     ("Version".to_owned(), info.version.clone()),
                     ("Endpoint".to_owned(), p.params.endpoint()),
-                    ("User".to_owned(), p.params.user.clone()),
+                    (
+                        "Role".to_owned(),
+                        match info.superuser {
+                            Some(true) => format!("{} (superuser)", info.user),
+                            Some(false) => format!("{} (not a superuser)", info.user),
+                            None => info.user.clone(),
+                        },
+                    ),
                     ("Login database".to_owned(), p.params.database.clone()),
                     (
                         "TLS".to_owned(),
@@ -585,6 +597,14 @@ impl Controller {
                 self.tree.borrow_mut().set_server_info(server, facts);
             }
             self.versions.borrow_mut().insert(server, info.version);
+            match info.superuser {
+                Some(flag) => {
+                    self.superusers.borrow_mut().insert(server, flag);
+                },
+                None => {
+                    self.superusers.borrow_mut().remove(&server);
+                },
+            }
             info.databases
         });
         if result.is_ok() {

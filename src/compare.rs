@@ -37,6 +37,44 @@ pub struct SnapIndex {
     pub columns: Vec<String>,
     /// For an HNSW index on a vector column: its operator class (`vector_cosine_ops` …).
     pub hnsw: Option<String>,
+    /// The server's own CREATE INDEX text, when it gives one (0.1.0-beta.22 on). It keeps
+    /// what the column list loses: DESC, expressions and a partial index's WHERE.
+    pub definition: Option<String>,
+}
+
+impl SnapIndex {
+    /// The part of the definition after the table: `USING btree (total DESC) WHERE …`.
+    fn tail(&self) -> Option<String> {
+        let def = self.definition.as_deref()?;
+        let at = def.find(" USING ")?;
+        Some(
+            def[at + 1..]
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" "),
+        )
+    }
+
+    /// How the list shows the index: its columns, or the definition's tail when there is one.
+    fn said(&self) -> String {
+        let unique = if self.unique { "unique " } else { "" };
+        match self.tail() {
+            Some(tail) => format!("{unique}{tail}"),
+            None => format!("{unique}({})", self.columns.join(", ")),
+        }
+    }
+
+    /// Whether two indexes of the same name are built the same way. Definitions are compared
+    /// when both sides have one; an older server has only the columns.
+    fn same_as(&self, other: &Self) -> bool {
+        if self.unique != other.unique || self.hnsw != other.hnsw {
+            return false;
+        }
+        match (self.tail(), other.tail()) {
+            (Some(a), Some(b)) => a == b,
+            _ => self.columns == other.columns,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -67,6 +105,10 @@ pub struct SnapTable {
     pub foreign_keys: Vec<SnapFk>,
     /// Indexes made with CREATE INDEX; those behind a constraint are left out.
     pub indexes: Vec<SnapIndex>,
+    /// How a partitioned table is split, e.g. `RANGE (d)`.
+    pub partition_by: Option<String>,
+    /// For a partition: its parent's schema and name, and its bound (`FOR VALUES …`, `DEFAULT`).
+    pub partition_of: Option<(String, String, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -82,6 +124,64 @@ pub struct Snapshot {
     pub tables: Vec<SnapTable>,
     pub views: Vec<SnapView>,
     pub sequences: Vec<SnapSequence>,
+    pub routines: Vec<SnapRoutine>,
+}
+
+/// A function or procedure, as the catalog gives it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SnapRoutine {
+    pub schema: String,
+    pub name: String,
+    pub procedure: bool,
+    /// `x integer, OUT total numeric(10,2)`.
+    pub params: String,
+    /// The return type of a function; empty for a procedure.
+    pub returns: String,
+    pub language: String,
+    /// Empty when the server does not show it (a routine of another owner).
+    pub body: String,
+}
+
+impl SnapRoutine {
+    const fn noun(&self) -> &'static str {
+        if self.procedure {
+            "procedure"
+        } else {
+            "function"
+        }
+    }
+
+    fn signature(&self) -> String {
+        if self.procedure {
+            format!("({})", self.params)
+        } else {
+            format!("({}) → {}", self.params, self.returns)
+        }
+    }
+
+    fn create(&self, to: &str) -> String {
+        let name = qualified(to, &self.name);
+        let body = self.body.trim();
+        if self.procedure {
+            format!(
+                "CREATE OR REPLACE PROCEDURE {name}({})\nLANGUAGE {}\nAS $$\n{body}\n$$",
+                self.params, self.language
+            )
+        } else {
+            format!(
+                "CREATE OR REPLACE FUNCTION {name}({})\nRETURNS {}\nLANGUAGE {}\nAS $$\n{body}\n$$",
+                self.params, self.returns, self.language
+            )
+        }
+    }
+
+    fn drop(&self, to: &str) -> String {
+        format!(
+            "DROP {} {}",
+            self.noun().to_uppercase(),
+            qualified(to, &self.name)
+        )
+    }
 }
 
 impl Snapshot {
@@ -94,6 +194,7 @@ impl Snapshot {
             .map(|t| t.schema.as_str())
             .chain(self.views.iter().map(|v| v.schema.as_str()))
             .chain(self.sequences.iter().map(|q| q.schema.as_str()))
+            .chain(self.routines.iter().map(|r| r.schema.as_str()))
             .collect();
         set.into_iter().map(str::to_owned).collect()
     }
@@ -123,21 +224,25 @@ pub struct Difference {
 
 // Where a statement goes in the script: what depends on a thing is dropped before it and
 // created after it.
+// Routines come before tables (column defaults and triggers call them) and go after them.
 const DROP_FK: u8 = 0;
 const DROP_VIEW: u8 = 1;
 const DROP_INDEX: u8 = 2;
 const DROP_KEY: u8 = 3;
 const DROP_COLUMN: u8 = 4;
 const DROP_TABLE: u8 = 5;
-const DROP_SEQUENCE: u8 = 6;
-const CREATE_SEQUENCE: u8 = 7;
-const CREATE_TABLE: u8 = 8;
-const ADD_COLUMN: u8 = 9;
-const ALTER_COLUMN: u8 = 10;
-const ADD_KEY: u8 = 11;
-const CREATE_INDEX: u8 = 12;
-const ADD_FK: u8 = 13;
-const CREATE_VIEW: u8 = 14;
+const DROP_ROUTINE: u8 = 6;
+const DROP_SEQUENCE: u8 = 7;
+const CREATE_SEQUENCE: u8 = 8;
+const CREATE_ROUTINE: u8 = 9;
+const CREATE_TABLE: u8 = 10;
+const CREATE_PARTITION: u8 = 11;
+const ADD_COLUMN: u8 = 12;
+const ALTER_COLUMN: u8 = 13;
+const ADD_KEY: u8 = 14;
+const CREATE_INDEX: u8 = 15;
+const ADD_FK: u8 = 16;
+const CREATE_VIEW: u8 = 17;
 
 /// The sequence a default draws from (`nextval('orders_id_seq')`), made first when missing.
 fn sequence_for(column: &SnapColumn, to: &str) -> Option<(u8, String)> {
@@ -211,6 +316,13 @@ fn index_sql(table: &str, ix: &SnapIndex) -> String {
             quote_ident(column)
         );
     }
+    if let Some(tail) = ix.tail() {
+        return format!(
+            "CREATE {}INDEX {} ON {table} {tail}",
+            if ix.unique { "UNIQUE " } else { "" },
+            quote_ident(&ix.name)
+        );
+    }
     format!(
         "CREATE {}INDEX {} ON {table} ({})",
         if ix.unique { "UNIQUE " } else { "" },
@@ -220,6 +332,18 @@ fn index_sql(table: &str, ix: &SnapIndex) -> String {
 }
 
 fn create_table(t: &SnapTable, schema: &str) -> String {
+    // A partition takes its columns from the parent, which lives in the same schema.
+    if let Some((parent_schema, parent, bound)) = &t.partition_of {
+        let parent = if *parent_schema == t.schema {
+            qualified(schema, parent)
+        } else {
+            qualified(parent_schema, parent)
+        };
+        return format!(
+            "CREATE TABLE {} PARTITION OF {parent} {bound}",
+            qualified(schema, &t.name)
+        );
+    }
     let mut parts: Vec<String> = t.columns.iter().map(column_clause).collect();
     if let Some(pk) = &t.primary_key {
         parts.push(format!(
@@ -242,8 +366,13 @@ fn create_table(t: &SnapTable, schema: &str) -> String {
             c.clause
         ));
     }
+    let split = t
+        .partition_by
+        .as_ref()
+        .map(|key| format!(" PARTITION BY {key}"))
+        .unwrap_or_default();
     format!(
-        "CREATE TABLE {} (\n    {}\n)",
+        "CREATE TABLE {} (\n    {}\n){split}",
         qualified(schema, &t.name),
         parts.join(",\n    ")
     )
@@ -273,7 +402,12 @@ pub fn diff(source: &Snapshot, from: &str, target: &Snapshot, to: &str) -> Vec<D
                     .iter()
                     .filter_map(|c| sequence_for(c, to))
                     .collect();
-                sql.push((CREATE_TABLE, create_table(s, to)));
+                let phase = if s.partition_of.is_some() {
+                    CREATE_PARTITION
+                } else {
+                    CREATE_TABLE
+                };
+                sql.push((phase, create_table(s, to)));
                 let table = qualified(to, name);
                 sql.extend(
                     s.indexes
@@ -321,13 +455,17 @@ pub fn diff(source: &Snapshot, from: &str, target: &Snapshot, to: &str) -> Vec<D
         }
     }
     view_diff(source, from, target, to, &mut out);
+    routine_diff(source, from, target, to, &mut out);
     out
 }
 
 fn table_diff(s: &SnapTable, d: &SnapTable, from: &str, to: &str, out: &mut Vec<Difference>) {
     let table = qualified(to, &s.name);
     let at = |what: &str| format!("{}.{what}", s.name);
-    for c in &s.columns {
+    // A partition's columns follow its parent's; changing the parent changes them.
+    let follows_parent = s.partition_of.is_some() && d.partition_of.is_some();
+    let columns: &[SnapColumn] = if follows_parent { &[] } else { &s.columns };
+    for c in columns {
         match d.columns.iter().find(|x| x.name == c.name) {
             None => out.push(Difference {
                 change: Change::Missing,
@@ -395,7 +533,7 @@ fn table_diff(s: &SnapTable, d: &SnapTable, from: &str, to: &str, out: &mut Vec<
             Some(_) => {},
         }
     }
-    for x in &d.columns {
+    for x in d.columns.iter().filter(|_| !follows_parent) {
         if !s.columns.iter().any(|c| c.name == x.name) {
             out.push(Difference {
                 change: Change::Extra,
@@ -595,26 +733,19 @@ fn table_diff(s: &SnapTable, d: &SnapTable, from: &str, to: &str, out: &mut Vec<
         }
     }
     for ix in &s.indexes {
-        let said = |i: &SnapIndex| {
-            format!(
-                "{}({})",
-                if i.unique { "unique " } else { "" },
-                i.columns.join(", ")
-            )
-        };
         match d.indexes.iter().find(|x| x.name == ix.name) {
             None => out.push(Difference {
                 change: Change::Missing,
                 kind: "index",
                 object: at(&ix.name),
-                detail: said(ix),
+                detail: ix.said(),
                 sql: vec![(CREATE_INDEX, index_sql(&table, ix))],
             }),
-            Some(x) if x != ix => out.push(Difference {
+            Some(x) if !x.same_as(ix) => out.push(Difference {
                 change: Change::Different,
                 kind: "index",
                 object: at(&ix.name),
-                detail: format!("{} → {}", said(x), said(ix)),
+                detail: format!("{} → {}", x.said(), ix.said()),
                 sql: vec![
                     (DROP_INDEX, format!("DROP INDEX {}", quote_ident(&x.name))),
                     (CREATE_INDEX, index_sql(&table, ix)),
@@ -629,7 +760,7 @@ fn table_diff(s: &SnapTable, d: &SnapTable, from: &str, to: &str, out: &mut Vec<
                 change: Change::Extra,
                 kind: "index",
                 object: at(&x.name),
-                detail: format!("({})", x.columns.join(", ")),
+                detail: x.said(),
                 sql: vec![(DROP_INDEX, format!("DROP INDEX {}", quote_ident(&x.name)))],
             });
         }
@@ -830,6 +961,86 @@ fn view_diff(
     }
 }
 
+/// Functions and procedures by name. A changed body is replaced in place; a changed
+/// signature or kind needs the old one dropped first. A routine whose body the server hides
+/// is compared by its signature alone, and cannot be created from here.
+fn routine_diff(
+    source: &Snapshot,
+    from: &str,
+    target: &Snapshot,
+    to: &str,
+    out: &mut Vec<Difference>,
+) {
+    let routines = |s: &Snapshot, schema: &str| -> BTreeMap<String, SnapRoutine> {
+        s.routines
+            .iter()
+            .filter(|r| r.schema == schema)
+            .map(|r| (r.name.clone(), r.clone()))
+            .collect()
+    };
+    let (src, dst) = (routines(source, from), routines(target, to));
+    let create = |r: &SnapRoutine| -> Vec<(u8, String)> {
+        if r.body.trim().is_empty() {
+            Vec::new()
+        } else {
+            vec![(CREATE_ROUTINE, r.create(to))]
+        }
+    };
+    for (name, r) in &src {
+        match dst.get(name) {
+            None => out.push(Difference {
+                change: Change::Missing,
+                kind: r.noun(),
+                object: name.clone(),
+                detail: if r.body.trim().is_empty() {
+                    format!("{} · its body is not visible to this role", r.signature())
+                } else {
+                    r.signature()
+                },
+                sql: create(r),
+            }),
+            Some(d) => {
+                let same_shape = d.procedure == r.procedure
+                    && same_body(&d.params, &r.params)
+                    && same_body(&d.returns, &r.returns);
+                let bodies_known = !r.body.trim().is_empty() && !d.body.trim().is_empty();
+                let same_inside = !bodies_known
+                    || (same_body(&d.body, &r.body) && same_body(&d.language, &r.language));
+                if same_shape && same_inside {
+                    continue;
+                }
+                let mut sql = Vec::new();
+                if !same_shape {
+                    sql.push((DROP_ROUTINE, d.drop(to)));
+                }
+                sql.extend(create(r));
+                out.push(Difference {
+                    change: Change::Different,
+                    kind: r.noun(),
+                    object: name.clone(),
+                    detail: if same_shape {
+                        format!("{} · body differs", r.signature())
+                    } else {
+                        format!("{} → {}", d.signature(), r.signature())
+                    },
+                    sql,
+                });
+            },
+        }
+    }
+    for (name, d) in &dst {
+        if !src.contains_key(name) {
+            out.push(Difference {
+                change: Change::Extra,
+                kind: d.noun(),
+                object: name.clone(),
+                detail: d.signature(),
+                sql: vec![(DROP_ROUTINE, d.drop(to))],
+            });
+        }
+    }
+}
+
 fn short(text: &str) -> String {
     let one: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if one.chars().count() > 80 {
@@ -1004,7 +1215,28 @@ pub fn compare_rows(
             });
         }
     }
+    out.rows.sort_by(|x, y| key_order(&x.key, &y.key));
     Ok(out)
+}
+
+/// Key order for the list: numbers by value, text as text, NULL last.
+fn key_order(a: &[Option<String>], b: &[Option<String>]) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    for (x, y) in a.iter().zip(b) {
+        let order = match (x, y) {
+            (None, None) => Ordering::Equal,
+            (None, Some(_)) => Ordering::Greater,
+            (Some(_), None) => Ordering::Less,
+            (Some(x), Some(y)) => match (x.parse::<f64>(), y.parse::<f64>()) {
+                (Ok(m), Ok(n)) => m.total_cmp(&n),
+                _ => x.cmp(y),
+            },
+        };
+        if order != Ordering::Equal {
+            return order;
+        }
+    }
+    a.len().cmp(&b.len())
 }
 
 fn value(v: &Option<String>) -> String {
@@ -1115,6 +1347,7 @@ mod tests {
                 definition: "SELECT 1".into(),
             }],
             sequences: vec![],
+            routines: vec![],
         };
         let target = Snapshot {
             tables: vec![
@@ -1130,6 +1363,7 @@ mod tests {
             ],
             views: vec![],
             sequences: vec![],
+            routines: vec![],
         };
         let d = diff(&source, "public", &target, "public");
         let has = |c: Change, kind: &str, obj: &str| {
@@ -1204,6 +1438,7 @@ mod tests {
             tables: vec![t.clone()],
             views: vec![],
             sequences: vec![seq.clone()],
+            routines: vec![],
         };
         let mut other = t;
         other.checks.clear();
@@ -1213,6 +1448,7 @@ mod tests {
             tables: vec![other],
             views: vec![],
             sequences: vec![seq2],
+            routines: vec![],
         };
         let sql = script(&diff(&s, "public", &target, "public"));
         assert!(
@@ -1238,6 +1474,7 @@ mod tests {
                 definition: "SELECT  id FROM a".into(),
             }],
             sequences: vec![],
+            routines: vec![],
         };
         let mut t = s.clone();
         t.views[0].definition = "select id from a;".into();
@@ -1303,10 +1540,139 @@ mod tests {
             unique: false,
             columns: vec!["emb".into()],
             hnsw: Some("vector_cosine_ops".into()),
+            definition: None,
         };
         assert_eq!(
             index_sql("\"public\".\"docs\"", &ix),
             "CREATE INDEX \"docs_emb\" ON \"public\".\"docs\" USING hnsw (\"emb\" vector_cosine_ops)"
         );
+    }
+
+    #[test]
+    fn an_index_keeps_its_order_expression_and_where() {
+        let ix = |definition: &str| SnapIndex {
+            name: "o_total".into(),
+            columns: vec!["total".into()],
+            definition: Some(definition.into()),
+            ..SnapIndex::default()
+        };
+        let mut s = table(
+            "o",
+            vec![col("id", "integer", false), col("total", "numeric", true)],
+        );
+        s.indexes.push(ix(
+            "CREATE INDEX o_total ON public.o USING btree (total DESC) WHERE (total > 10)",
+        ));
+        let mut d = s.clone();
+        d.indexes[0] = ix("CREATE INDEX o_total ON public.o USING btree (total)");
+        let diffs = diff(
+            &Snapshot {
+                tables: vec![s],
+                ..Snapshot::default()
+            },
+            "public",
+            &Snapshot {
+                tables: vec![d],
+                ..Snapshot::default()
+            },
+            "public",
+        );
+        assert_eq!(diffs.len(), 1);
+        assert_eq!(diffs[0].change, Change::Different);
+        assert!(script(&diffs).contains(
+            &"CREATE INDEX \"o_total\" ON \"public\".\"o\" USING btree (total DESC) WHERE (total > 10);"
+                .to_string()
+        ));
+    }
+
+    #[test]
+    fn a_partition_is_created_under_its_parent() {
+        let mut parent = table(
+            "s",
+            vec![col("id", "integer", false), col("d", "date", true)],
+        );
+        parent.primary_key = None;
+        parent.partition_by = Some("RANGE (d)".into());
+        let mut part = parent.clone();
+        part.name = "s_2026".into();
+        part.partition_by = None;
+        part.partition_of = Some((
+            "public".into(),
+            "s".into(),
+            "FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')".into(),
+        ));
+        let source = Snapshot {
+            tables: vec![part, parent],
+            ..Snapshot::default()
+        };
+        let sql = script(&diff(&source, "public", &Snapshot::default(), "public"));
+        assert!(sql[0].ends_with(") PARTITION BY RANGE (d);"), "{sql:?}");
+        assert_eq!(
+            sql[1],
+            "CREATE TABLE \"public\".\"s_2026\" PARTITION OF \"public\".\"s\" \
+             FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');"
+        );
+    }
+
+    #[test]
+    fn rows_are_listed_in_key_order_with_numbers_as_numbers() {
+        let cols = vec!["id".to_owned()];
+        let src: Vec<Row> = ["2", "10", "1"].iter().map(|v| r(&[Some(*v)])).collect();
+        let diff = compare_rows(&cols, &src, &cols, &[], &cols).unwrap();
+        let keys: Vec<_> = diff
+            .rows
+            .iter()
+            .map(|d| d.key[0].clone().unwrap())
+            .collect();
+        assert_eq!(keys, ["1", "2", "10"]);
+    }
+
+    #[test]
+    fn functions_are_created_replaced_and_dropped() {
+        let f = |name: &str, params: &str, body: &str| SnapRoutine {
+            schema: "public".into(),
+            name: name.into(),
+            params: params.into(),
+            returns: "integer".into(),
+            language: "SQL".into(),
+            body: body.into(),
+            ..SnapRoutine::default()
+        };
+        let source = Snapshot {
+            routines: vec![
+                f("only_here", "x integer", "SELECT x"),
+                f("new_body", "x integer", "SELECT x + 1"),
+                f("new_args", "x integer, y integer", "SELECT x + y"),
+            ],
+            ..Snapshot::default()
+        };
+        let target = Snapshot {
+            routines: vec![
+                f("new_body", "x integer", "SELECT x"),
+                f("new_args", "x integer", "SELECT x"),
+                f("only_there", "", "SELECT 1"),
+            ],
+            ..Snapshot::default()
+        };
+        let diffs = diff(&source, "public", &target, "public");
+        let sql = script(&diffs);
+        assert_eq!(diffs.len(), 4, "{diffs:?}");
+        // The changed signature is dropped first; a new body is replaced in place.
+        assert!(sql.contains(&"DROP FUNCTION \"public\".\"new_args\";".to_owned()));
+        assert!(!sql.contains(&"DROP FUNCTION \"public\".\"new_body\";".to_owned()));
+        assert!(sql.contains(&"DROP FUNCTION \"public\".\"only_there\";".to_owned()));
+        assert!(sql.iter().any(|s| s.starts_with(
+            "CREATE OR REPLACE FUNCTION \"public\".\"only_here\"(x integer)\nRETURNS integer"
+        )));
+        // Whitespace alone is no difference.
+        let same = Snapshot {
+            routines: vec![f("only_here", "x integer", "  SELECT   x ")],
+            ..Snapshot::default()
+        };
+        let back = Snapshot {
+            routines: vec![f("only_here", "x integer", "SELECT x")],
+            ..Snapshot::default()
+        };
+        assert!(diff(&same, "public", &back, "public").is_empty());
     }
 }

@@ -8,8 +8,8 @@ import { CellInput, Heading } from "designer.slint";
 
 // Widths of the privilege matrix, shared by its header and its rows.
 global Matrix {
-    out property <length> relation: 146px;
-    out property <length> cell: 68px;
+    out property <length> relation: 134px;
+    out property <length> cell: 72px;
     out property <length> row-toggle: 58px;
     out property <length> total: 12px + relation + 7 * cell + row-toggle + 12px;
 }
@@ -214,7 +214,7 @@ component GrantCell inherits Rectangle {
         if root.state == 2: Text {
             text: "+grant";
             color: Theme.accent-fg;
-            font-size: 10px;
+            font-size: Metrics.text-xs;
             font-family: Metrics.font-mono;
             vertical-alignment: center;
         }
@@ -536,7 +536,7 @@ export component SecurityView inherits Rectangle {
                                         Text {
                                             text: role.detail;
                                             color: Theme.muted-fg;
-                                            font-size: 10px;
+                                            font-size: Metrics.text-xs;
                                             overflow: elide;
                                         }
                                     }
@@ -558,7 +558,7 @@ export component SecurityView inherits Rectangle {
                                                 color: role.state == "new" ? Theme.success
                                                     : role.state == "dropped" ? Theme.destructive
                                                     : Theme.warning;
-                                                font-size: 10px;
+                                                font-size: Metrics.text-xs;
                                             }
                                         }
                                     }
@@ -597,7 +597,7 @@ export component SecurityView inherits Rectangle {
                     Text {
                         text: "Logins and passwords come from the server's --auth-user list.";
                         color: Theme.muted-fg;
-                        font-size: 10px;
+                        font-size: Metrics.text-xs;
                         wrap: word-wrap;
                     }
                 }
@@ -939,7 +939,7 @@ export component SecurityView inherits Rectangle {
                                 Text {
                                     text: p;
                                     color: col-touch.has-hover ? Theme.foreground : Theme.muted-fg;
-                                    font-size: 10px;
+                                    font-size: Metrics.text-xs;
                                     font-weight: 600;
                                 }
 
@@ -1016,7 +1016,7 @@ export component SecurityView inherits Rectangle {
                                         row-text := Text {
                                             text: "all / none";
                                             color: row-touch.has-hover ? Theme.foreground : Theme.muted-fg;
-                                            font-size: 10px;
+                                            font-size: Metrics.text-xs;
                                         }
 
                                         row-touch := TouchArea {
@@ -1042,7 +1042,7 @@ export component SecurityView inherits Rectangle {
                     Text {
                         text: "Click a box to cycle: none, granted, with grant option. Click a column or row name to set all of it.";
                         color: Theme.muted-fg;
-                        font-size: 10px;
+                        font-size: Metrics.text-xs;
                         vertical-alignment: center;
                         wrap: word-wrap;
                     }
@@ -1124,7 +1124,7 @@ export component SecurityView inherits Rectangle {
                                         Text {
                                             text: t.policies == 0 ? "no policy" : t.policies == 1 ? "1 policy" : t.policies + " policies";
                                             color: Theme.muted-fg;
-                                            font-size: 10px;
+                                            font-size: Metrics.text-xs;
                                         }
                                     }
 
@@ -1152,7 +1152,7 @@ export component SecurityView inherits Rectangle {
                     Text {
                         text: "RLS on: a role sees and writes only the rows a policy lets it. A superuser bypasses policies.";
                         color: Theme.muted-fg;
-                        font-size: 10px;
+                        font-size: Metrics.text-xs;
                         wrap: word-wrap;
                     }
                 }
@@ -1361,7 +1361,7 @@ export component SecurityView inherits Rectangle {
                         Text {
                             text: "USING filters reads, WITH CHECK validates writes. Changing the command, kind or name recreates the policy.";
                             color: Theme.muted-fg;
-                            font-size: 10px;
+                            font-size: Metrics.text-xs;
                             wrap: word-wrap;
                         }
                     }

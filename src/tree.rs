@@ -589,6 +589,54 @@ impl TreeState {
         self.fetch_for(id)
     }
 
+    /// Open every row above `node` so it shows, and return what has to be fetched for that
+    /// (the database list, the catalog). The node itself is left as it is.
+    pub fn reveal(&mut self, node: &Node) -> Vec<Fetch> {
+        let server = node.server();
+        let mut above = vec![
+            Node::Server(server),
+            Node::Folder {
+                server,
+                database: String::new(),
+                part: "databases".into(),
+            },
+        ];
+        if let Some(database) = node.database() {
+            let database = database.to_owned();
+            above.push(Node::Database {
+                server,
+                database: database.clone(),
+            });
+            if let Node::Object { schema, kind, .. } | Node::Group { schema, kind, .. } = node {
+                above.push(Node::Folder {
+                    server,
+                    database: database.clone(),
+                    part: "schemas".into(),
+                });
+                above.push(Node::Schema {
+                    server,
+                    database: database.clone(),
+                    schema: schema.clone(),
+                });
+                if matches!(node, Node::Object { .. }) {
+                    above.push(Node::Group {
+                        server,
+                        database,
+                        schema: schema.clone(),
+                        kind: *kind,
+                    });
+                }
+            }
+        }
+        let mut fetches = Vec::new();
+        for n in above {
+            let id = n.id();
+            self.closed.remove(&id);
+            fetches.extend(self.expand(&id));
+        }
+        fetches
+    }
+
     #[must_use]
     pub fn is_expanded(&self, id: &str) -> bool {
         self.is_open(id)
@@ -650,6 +698,20 @@ impl TreeState {
     pub fn set_catalog(&mut self, server: u32, database: &str, result: Result<Catalog, String>) {
         self.catalogs
             .insert((server, database.to_owned()), into_load(result));
+    }
+
+    /// Start loading the catalog of a database that has none yet, loaded or loading; the
+    /// navigator need not show it.
+    pub fn want_catalog(&mut self, server: u32, database: &str) -> Option<Fetch> {
+        let key = (server, database.to_owned());
+        if self.catalogs.contains_key(&key) {
+            return None;
+        }
+        self.catalogs.insert(key, Load::Loading);
+        Some(Fetch::Catalog {
+            server,
+            database: database.to_owned(),
+        })
     }
 
     /// The loaded catalog of a database, if any.

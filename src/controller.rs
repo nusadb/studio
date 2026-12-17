@@ -353,6 +353,8 @@ pub struct Controller {
     info: RefCell<HashMap<String, Load<ObjectInfo>>>,
     /// `version()` of each server, once connected.
     versions: RefCell<HashMap<u32, String>>,
+    /// Whether each connected server's session is a superuser, when the server said.
+    superusers: RefCell<HashMap<u32, bool>>,
     /// The `(server, database)` the editor runs against.
     target: RefCell<Option<(u32, String)>>,
     sql: RefCell<String>,
@@ -512,6 +514,7 @@ impl Controller {
             selection: RefCell::new(None),
             info: RefCell::new(HashMap::new()),
             versions: RefCell::new(HashMap::new()),
+            superusers: RefCell::new(HashMap::new()),
             target: RefCell::new(None),
             sql: RefCell::new(starter_sql()),
             running: Cell::new(false),
@@ -857,7 +860,13 @@ impl Controller {
         window.set_inspector_definition(definition.into());
         window.set_inspector_comment(comment.into());
         window.set_inspector_notes(ModelRc::new(VecModel::from(notes)));
-        let maintenance = shown.as_ref().map(maint_view::offered).unwrap_or_default();
+        let mut maintenance = shown.as_ref().map(maint_view::offered).unwrap_or_default();
+        // CHECKPOINT is for a superuser only (0.1.0-beta.23 on): not offered to another role.
+        if let Some(node) = shown.as_ref()
+            && self.superusers.borrow().get(&node.server()) == Some(&false)
+        {
+            maintenance.retain(|m| *m != maint_view::label::CHECKPOINT);
+        }
         // The right-click menu: the same actions, the maintenance, then copy / refresh and
         // the destructive ones last, each group after a separator.
         if let Some(node) = shown.as_ref() {

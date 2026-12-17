@@ -1,14 +1,16 @@
 //! "Export as SQL…" on a database or a schema: one `.sql` file that recreates it, structure and
 //! rows.
 //!
-//! Order matters for a file meant to be run: schema, sequences, then tables with every table
-//! after the tables its foreign keys point to, then their rows in that same order, then views
-//! and materialized views (which read the tables). The whole file is one transaction. Rows are
+//! Order matters for a file meant to be run: schema, sequences, functions (column defaults and
+//! triggers call them), then tables with every table after the tables its foreign keys point
+//! to, then their rows in that same order, then views and materialized views (which read the
+//! tables). The whole file is one transaction. Rows are
 //! streamed per table into a temporary file by the ordinary export, so a big table is never
 //! held in memory, and the parts are joined at the end.
 //!
-//! Not in the dump: functions (NusaDB's catalog does not give their parameter types, see the
-//! report), roles and grants (per server, and passwords live outside SQL).
+//! Not in the dump: roles and grants (per server, and passwords live outside SQL). A function
+//! needs a server that gives its parameter types (0.1.0-beta.21 on) and shows its body (its
+//! owner or a superuser); otherwise the file says which one is missing.
 
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Write};
@@ -85,6 +87,29 @@ fn dependency_order(objects: &[DbObject], infos: &HashMap<usize, ObjectInfo>) ->
     done
 }
 
+/// Partitions whose parent's DDL creates them (the server gave their bounds). The parent's
+/// statement makes them and its rows hold theirs, so they get no statement or rows of their own.
+fn made_by_parent(objects: &[DbObject], infos: &HashMap<usize, ObjectInfo>) -> HashSet<usize> {
+    let mut out = HashSet::new();
+    for (i, info) in infos {
+        let parent = &objects[*i];
+        for (partition, _) in info.partitions.iter().filter(|(_, b)| !b.is_empty()) {
+            let (schema, name) = partition
+                .split_once('.')
+                .map_or((parent.schema.as_str(), partition.as_str()), |(s, n)| {
+                    (s, n)
+                });
+            if let Some(found) = objects
+                .iter()
+                .position(|o| o.kind == ObjectKind::Table && o.schema == schema && o.name == name)
+            {
+                out.insert(found);
+            }
+        }
+    }
+    out
+}
+
 impl Controller {
     /// Start "Export as SQL…" for a database or schema node.
     pub(super) fn dump_start(&self, window: &AppWindow, node: &Node) {
@@ -117,6 +142,7 @@ impl Controller {
                                 | ObjectKind::View
                                 | ObjectKind::MaterializedView
                                 | ObjectKind::Sequence
+                                | ObjectKind::Function
                         )
                     })
                     .cloned()
@@ -192,13 +218,30 @@ impl Controller {
             let Some(d) = dump.as_mut() else { return };
             match result {
                 Ok(info) => {
+                    // A function the server cannot fully describe is written as a comment;
+                    // the top of the file says so.
+                    let o = &d.objects[i];
+                    if o.kind == ObjectKind::Function {
+                        let text = ddl::object_ddl(o.kind, &o.schema, &o.name, &info);
+                        if let Some(why) = text.lines().next().filter(|l| l.starts_with("-- ")) {
+                            d.failed.push(format!(
+                                "function {}: {}",
+                                o.name,
+                                why.trim_start_matches("-- ")
+                            ));
+                        }
+                    }
                     d.infos.insert(i, info);
                 },
                 Err(e) => d.failed.push(format!("{}: {e}", d.objects[i].name)),
             }
             d.waiting -= 1;
             if d.waiting == 0 {
-                d.tables = dependency_order(&d.objects, &d.infos);
+                let partitions = made_by_parent(&d.objects, &d.infos);
+                d.tables = dependency_order(&d.objects, &d.infos)
+                    .into_iter()
+                    .filter(|t| !partitions.contains(t))
+                    .collect();
                 true
             } else {
                 false
@@ -287,8 +330,8 @@ fn write_dump(d: &Dump) -> std::io::Result<usize> {
     writeln!(out, "-- {} exported by NusaDB Studio", d.scope)?;
     writeln!(
         out,
-        "-- Functions, roles and grants are not included. Run in one transaction: on any error \
-         nothing is created."
+        "-- Roles and grants are not included. Run in one transaction: on any error nothing is \
+         created."
     )?;
     for f in &d.failed {
         writeln!(out, "-- Not exported: {f}")?;
@@ -312,9 +355,11 @@ fn write_dump(d: &Dump) -> std::io::Result<usize> {
             .map(|info| ddl::object_ddl(o.kind, &o.schema, &o.name, info))
     };
     let of_kind = |k: ObjectKind| (0..d.objects.len()).filter(move |i| d.objects[*i].kind == k);
-    for i in of_kind(ObjectKind::Sequence) {
-        if let Some(text) = ddl_of(i) {
-            writeln!(out, "\n{}", text.trim_end())?;
+    for kind in [ObjectKind::Sequence, ObjectKind::Function] {
+        for i in of_kind(kind) {
+            if let Some(text) = ddl_of(i) {
+                writeln!(out, "\n{}", text.trim_end())?;
+            }
         }
     }
     for &t in &d.tables {
@@ -407,5 +452,28 @@ mod tests {
         assert!(pos("customers") < pos("orders"));
         assert!(pos("orders") < pos("order_items"));
         assert_eq!(order.len(), 4);
+    }
+
+    #[test]
+    fn partitions_are_left_to_their_parent() {
+        let objects = vec![
+            table("public", "sales"),
+            table("public", "sales_2026"),
+            table("public", "sales_old"),
+        ];
+        let mut infos = HashMap::new();
+        infos.insert(
+            0,
+            ObjectInfo {
+                partitions: vec![
+                    ("sales_2026".into(), "FOR VALUES FROM (1) TO (2)".into()),
+                    // No bound: the parent's DDL cannot make it, so it keeps its own.
+                    ("sales_old".into(), String::new()),
+                ],
+                ..ObjectInfo::default()
+            },
+        );
+        let made: Vec<usize> = made_by_parent(&objects, &infos).into_iter().collect();
+        assert_eq!(made, [1]);
     }
 }

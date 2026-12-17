@@ -18,8 +18,11 @@ pub struct Planned {
     pub exists: bool,
     /// The primary key's columns in the source; empty when it has none.
     pub key: Vec<String>,
-    /// Tables of the same schema it refers to with a foreign key.
+    /// Tables of the same schema it refers to with a foreign key, and a partition's parent.
     pub refers_to: Vec<String>,
+    /// For a partition of a table in the same schema: that parent. Its rows are the parent's
+    /// too, so copying both would add them twice.
+    pub parent: Option<String>,
 }
 
 /// The tables of `from` in `source`, as they stand against `to` in `target`.
@@ -35,15 +38,29 @@ pub fn plan(source: &Snapshot, from: &str, target: &Snapshot, to: &str) -> Vec<P
         .tables
         .iter()
         .filter(|t| t.schema == from)
-        .map(|t| Planned {
-            name: t.name.clone(),
-            exists: there.contains(t.name.as_str()),
-            key: t
-                .primary_key
+        .map(|t| {
+            let parent = t
+                .partition_of
                 .as_ref()
-                .map(|k| k.columns.clone())
-                .unwrap_or_default(),
-            refers_to: refs(t, from),
+                .filter(|(schema, _, _)| schema == from)
+                .map(|(_, parent, _)| parent.clone());
+            let mut refers_to = refs(t, from);
+            if let Some(parent) = &parent
+                && !refers_to.contains(parent)
+            {
+                refers_to.push(parent.clone());
+            }
+            Planned {
+                name: t.name.clone(),
+                exists: there.contains(t.name.as_str()),
+                key: t
+                    .primary_key
+                    .as_ref()
+                    .map(|k| k.columns.clone())
+                    .unwrap_or_default(),
+                refers_to,
+                parent,
+            }
         })
         .collect();
     out.sort_by(|a, b| a.name.cmp(&b.name));
@@ -278,5 +295,21 @@ mod tests {
         assert!(
             sql[0].starts_with("INSERT INTO \"t\" (\"id\", \"name\") VALUES ('11', 'it''s 11')")
         );
+    }
+
+    #[test]
+    fn a_partition_goes_after_its_parent() {
+        let mut parent = table("z_sales", None);
+        parent.partition_by = Some("RANGE (d)".into());
+        let mut part = table("a_2026", None);
+        part.partition_of = Some(("public".into(), "z_sales".into(), "DEFAULT".into()));
+        let source = Snapshot {
+            tables: vec![part, parent],
+            ..Snapshot::default()
+        };
+        let planned = plan(&source, "public", &Snapshot::default(), "public");
+        assert_eq!(planned[0].parent.as_deref(), Some("z_sales"));
+        let names: Vec<String> = order(&planned).into_iter().map(|p| p.name).collect();
+        assert_eq!(names, ["z_sales", "a_2026"]);
     }
 }
