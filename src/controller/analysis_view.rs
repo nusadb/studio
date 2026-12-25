@@ -833,8 +833,9 @@ impl Controller {
                     .zip(METRIC_ORDER)
                     // One slot per metric (cosine, L2, inner product, L1); "" where none.
                     .map(|(ix, m)| {
-                        ix.as_ref()
-                            .map_or_else(SharedString::new, |n| format!("{n} · {}", m.label()).into())
+                        ix.as_ref().map_or_else(SharedString::new, |n| {
+                            format!("{n} · {}", m.label()).into()
+                        })
                     })
                     .collect();
                 let indexed: Vec<bool> = c.indexes.iter().map(Option::is_some).collect();
