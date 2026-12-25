@@ -622,6 +622,11 @@ pub fn install(window: &AppWindow, controller: Rc<Controller>) {
     });
     bind_global!(crate::ui::MonitorStore, on_cancel_session, |c, w, i| c
         .monitor_cancel(&w, i));
+    bind_global!(crate::ui::MonitorStore, on_cancel_pid, |c, w, pid| {
+        if let Ok(pid) = pid.parse::<i64>() {
+            c.monitor_cancel_pid(&w, pid);
+        }
+    });
     bind_global!(crate::ui::MonitorStore, on_refresh_settings, |c, w| c
         .monitor_settings(&w));
     bind_global!(crate::ui::MonitorStore, on_copy_raw, |c, w| {
@@ -659,6 +664,7 @@ pub fn install(window: &AppWindow, controller: Rc<Controller>) {
     });
     bind!(on_sec_new_role, |c, w, name| c.security_new_role(&w, &name));
     bind!(on_sec_drop_role, |c, w| c.security_toggle_drop(&w));
+    bind!(on_sec_rename_role, |c, w| c.security_rename_role(&w));
     bind!(on_sec_flag, |c, w, flag, on| {
         if let Ok(flag) = usize::try_from(flag) {
             c.security_flag(&w, flag, on);

@@ -67,6 +67,9 @@ type SessionKey = (u32, String);
 pub struct DriverProbe {
     runtime: Runtime,
     sessions: Arc<Mutex<HashMap<SessionKey, Session>>>,
+    /// A second connection per server for the Monitor, so reading the server's sessions or
+    /// cancelling one does not wait behind a statement on the user's own session.
+    side: Arc<Mutex<HashMap<SessionKey, Session>>>,
     cancels: Arc<Mutex<HashMap<SessionKey, CancelHandle>>>,
     /// One listener task per database, told which channels to hold.
     listeners: Arc<Mutex<HashMap<SessionKey, tokio::sync::watch::Sender<Vec<String>>>>>,
@@ -97,6 +100,7 @@ impl DriverProbe {
         Ok(Self {
             runtime,
             sessions: Arc::default(),
+            side: Arc::default(),
             cancels: Arc::default(),
             listeners: Arc::default(),
         })
@@ -128,6 +132,48 @@ impl DriverProbe {
             + 'static,
     {
         let session = self.session(&target);
+        self.with_slot(session, true, target, reply, work);
+    }
+
+    /// As [`Self::with_connection`], on the Monitor's side connection to the target.
+    fn with_side_connection<T, F>(&self, target: Target, reply: Reply<T>, work: F)
+    where
+        T: Send + 'static,
+        F: for<'c> FnOnce(
+                &'c mut AsyncConnection,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<T, String>> + Send + 'c>,
+            > + Send
+            + 'static,
+    {
+        let session = {
+            let mut side = self.side.lock().unwrap_or_else(PoisonError::into_inner);
+            Arc::clone(
+                side.entry((target.server, target.database.clone()))
+                    .or_default(),
+            )
+        };
+        self.with_slot(session, false, target, reply, work);
+    }
+
+    /// Run `work` on the connection in `session`; `primary` is the user's own session, whose
+    /// cancel key Stop uses.
+    fn with_slot<T, F>(
+        &self,
+        session: Session,
+        primary: bool,
+        target: Target,
+        reply: Reply<T>,
+        work: F,
+    ) where
+        T: Send + 'static,
+        F: for<'c> FnOnce(
+                &'c mut AsyncConnection,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<T, String>> + Send + 'c>,
+            > + Send
+            + 'static,
+    {
         let cancels = Arc::clone(&self.cancels);
         self.runtime.spawn(async move {
             let mut slot = session.lock().await;
@@ -178,13 +224,15 @@ impl DriverProbe {
                                 .query("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY")
                                 .await;
                         }
-                        cancels
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .insert(
-                                (target.server, target.database.clone()),
-                                conn.cancel_handle(),
-                            );
+                        if primary {
+                            cancels
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .insert(
+                                    (target.server, target.database.clone()),
+                                    conn.cancel_handle(),
+                                );
+                        }
                         *slot = Some((target.params.clone(), conn, Instant::now()));
                     },
                     Err(error) => {
@@ -698,12 +746,13 @@ impl Backend for DriverProbe {
 
     fn disconnect(&self, server: u32) {
         crate::activity::forget(server);
-        let doomed: Vec<Session> = {
-            let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut doomed: Vec<Session> = Vec::new();
+        for map in [&self.sessions, &self.side] {
+            let mut sessions = map.lock().unwrap_or_else(PoisonError::into_inner);
             let keys: Vec<SessionKey> =
                 sessions.keys().filter(|k| k.0 == server).cloned().collect();
-            keys.iter().filter_map(|k| sessions.remove(k)).collect()
-        };
+            doomed.extend(keys.iter().filter_map(|k| sessions.remove(k)));
+        }
         self.cancels
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -715,6 +764,57 @@ impl Backend for DriverProbe {
                 }
             }
         });
+    }
+
+    fn server_sessions(
+        &self,
+        target: Target,
+        reply: Reply<Option<Vec<crate::backend::ServerSession>>>,
+    ) {
+        self.with_side_connection(target, reply, |conn| Box::pin(read_server_sessions(conn)));
+    }
+
+    fn cancel_server_session(&self, target: Target, pid: i64, reply: Reply<bool>) {
+        self.with_side_connection(target, reply, move |conn| {
+            Box::pin(async move {
+                let found =
+                    rows(conn, &format!("SELECT nusadb_cancel_session({pid})"), &[]).await?;
+                Ok(is_true(&cell(found.first(), 0)))
+            })
+        });
+    }
+}
+
+/// The server's sessions, the reading session's own left out; `None` when the server has no
+/// such list. A role that is not a superuser sees its own and those of roles it inherits.
+async fn read_server_sessions(
+    conn: &mut AsyncConnection,
+) -> Result<Option<Vec<crate::backend::ServerSession>>, String> {
+    let sql = "SELECT pid, user_name, database, client_addr, state, query, \
+               EXTRACT(EPOCH FROM now() - query_start), \
+               EXTRACT(EPOCH FROM now() - xact_start), \
+               pid = nusadb_backend_pid() \
+               FROM nusadb_sessions ORDER BY xact_start, query_start";
+    match rows(conn, sql, &[]).await {
+        Ok(found) => Ok(Some(
+            found
+                .iter()
+                .filter(|r| !is_true(&cell(Some(r), 8)))
+                .map(|r| crate::backend::ServerSession {
+                    pid: cell(Some(r), 0).parse().unwrap_or(0),
+                    user: cell(Some(r), 1),
+                    database: cell(Some(r), 2),
+                    client: cell(Some(r), 3),
+                    state: cell(Some(r), 4),
+                    query: cell(Some(r), 5),
+                    query_secs: cell(Some(r), 6).parse().ok(),
+                    xact_secs: cell(Some(r), 7).parse().ok(),
+                })
+                .collect(),
+        )),
+        // No such catalog yet: an older server.
+        Err(e) if e.contains("42P01") || e.contains("does not exist") => Ok(None),
+        Err(e) => Err(e),
     }
 }
 
@@ -884,6 +984,21 @@ async fn describe_other_grants(conn: &mut AsyncConnection, out: &mut Security) {
         }
         for ((grantee, schema, table, privilege, grantable), columns) in by {
             let option = if grantable { ", with grant option" } else { "" };
+            out.other_grant_sql.push((
+                schema.clone(),
+                format!(
+                    "GRANT {privilege} ({}) ON {}.{} TO {}{}",
+                    columns
+                        .iter()
+                        .map(|c| quote_ident(c))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    quote_ident(&schema),
+                    quote_ident(&table),
+                    crate::security::grantee(&grantee),
+                    if grantable { " WITH GRANT OPTION" } else { "" }
+                ),
+            ));
             out.other_grants.push((
                 grantee,
                 format!(
@@ -908,6 +1023,25 @@ async fn describe_other_grants(conn: &mut AsyncConnection, out: &mut Security) {
             } else {
                 ""
             };
+            // Every database grants these to PUBLIC on its own: nothing to recreate.
+            let built_in = grantee.eq_ignore_ascii_case(crate::security::PUBLIC)
+                && schema == "public"
+                && matches!(privilege.as_str(), "USAGE" | "CREATE");
+            if !built_in {
+                out.other_grant_sql.push((
+                    schema.clone(),
+                    format!(
+                        "GRANT {privilege} ON SCHEMA {} TO {}{}",
+                        quote_ident(&schema),
+                        crate::security::grantee(&grantee),
+                        if grantable == "YES" {
+                            " WITH GRANT OPTION"
+                        } else {
+                            ""
+                        }
+                    ),
+                ));
+            }
             out.other_grants
                 .push((grantee, format!("{privilege} on schema {schema}{option}")));
         }
@@ -1509,7 +1643,20 @@ async fn load_snapshot(conn: &mut AsyncConnection) -> Result<crate::compare::Sna
     };
     let constraint_names: Vec<String> = declared.iter().map(|d| cell(Some(d), 2)).collect();
 
-    let mut snap = Snapshot::default();
+    let mut snap = Snapshot {
+        schemas: rows(
+            conn,
+            "SELECT schema_name FROM information_schema.schemata \
+             WHERE schema_name <> 'information_schema' ORDER BY schema_name",
+            &[],
+        )
+        .await
+        .unwrap_or_default()
+        .iter()
+        .map(|r| cell(Some(r), 0))
+        .collect(),
+        ..Snapshot::default()
+    };
     for t in &tables {
         let (schema, name) = (cell(Some(t), 0), cell(Some(t), 1));
         if schema == "public" && matviews.contains(&name) {

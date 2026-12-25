@@ -207,6 +207,366 @@ component FleetRow inherits Rectangle {
     }
 }
 
+// The prepared transactions waiting in the watched database, with commit and roll back. Read over
+// SQL like the sessions.
+component PreparedXacts inherits Panel {
+    in property <[MonXact]> xacts;
+    in property <string> xacts-note;
+    in property <string> xacts-database;
+    callback refresh-xacts();
+    callback xact(int, string);
+
+    min-height: 120px;
+
+    VerticalLayout {
+        alignment: start;
+        padding: Metrics.s3;
+        spacing: Metrics.s2;
+
+        HorizontalLayout {
+            spacing: Metrics.s2;
+            height: 24px;
+
+            Heading {
+                text: "PREPARED TRANSACTIONS IN " + root.xacts-database;
+                horizontal-stretch: 0;
+            }
+
+            Rectangle { }
+
+            AppButton {
+                label: "Refresh";
+                icon: "refresh";
+                variant: "ghost";
+                size: "sm";
+                horizontal-stretch: 0;
+                clicked => {
+                    root.refresh-xacts();
+                }
+            }
+        }
+
+        if root.xacts.length == 0: Text {
+            text: root.xacts-note;
+            color: Theme.muted-fg;
+            font-size: Metrics.text-sm;
+            wrap: word-wrap;
+        }
+
+        if root.xacts.length > 0: HorizontalLayout {
+            height: 20px;
+
+            Heading {
+                text: "GID";
+                width: 170px;
+            }
+
+            Heading {
+                text: "PREPARED";
+                width: 180px;
+            }
+
+            Heading {
+                text: "OWNER";
+                width: 110px;
+            }
+
+            Rectangle { }
+        }
+
+        for x[i] in root.xacts: HorizontalLayout {
+            height: 30px;
+
+            Text {
+                text: x.gid;
+                width: 170px;
+                color: Theme.foreground;
+                font-size: Metrics.text-sm;
+                font-family: Metrics.font-mono;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            Text {
+                text: x.prepared;
+                width: 180px;
+                color: Theme.muted-fg;
+                font-size: Metrics.text-xs;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            Text {
+                text: x.owner;
+                width: 110px;
+                color: Theme.muted-fg;
+                font-size: Metrics.text-xs;
+                font-family: Metrics.font-mono;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            Rectangle { }
+
+            VerticalLayout {
+                alignment: center;
+
+                AppButton {
+                    label: "Commit…";
+                    variant: "outline";
+                    size: "sm";
+                    clicked => {
+                        root.xact(i, "COMMIT");
+                    }
+                }
+            }
+
+            Rectangle { width: Metrics.s1; }
+
+            VerticalLayout {
+                alignment: center;
+
+                AppButton {
+                    label: "Roll back…";
+                    variant: "ghost";
+                    size: "sm";
+                    clicked => {
+                        root.xact(i, "ROLLBACK");
+                    }
+                }
+            }
+        }
+
+    }
+}
+
+// The sessions over the server's settings, each the full width so a statement or a setting's
+// value is read whole. Both come over SQL, so they show whether or not the server has a metrics
+// endpoint.
+component SessionsAndSettings inherits VerticalLayout {
+    spacing: Metrics.s3;
+
+    // ── Sessions ─────────────────────────────────────────────
+    Panel {
+        min-height: max(120px, 120px + MonitorStore.sessions.length * 30px);
+
+        VerticalLayout {
+            alignment: start;
+            padding: Metrics.s3;
+            spacing: Metrics.s2;
+
+            // The same 24 px header row as Server settings below it.
+            HorizontalLayout {
+                height: 24px;
+
+                Heading {
+                    text: MonitorStore.sessions-server ? "SESSIONS" : "SESSIONS OF THIS STUDIO";
+                    vertical-alignment: center;
+                }
+            }
+
+            Text {
+                text: MonitorStore.sessions-note;
+                color: Theme.muted-fg;
+                font-size: Metrics.text-xs;
+                wrap: word-wrap;
+            }
+
+            if MonitorStore.sessions.length == 0: Text {
+                text: MonitorStore.sessions-server ? "No other session is open." : "None open yet: run something on this server.";
+                color: Theme.muted-fg;
+                font-size: Metrics.text-sm;
+            }
+
+            // Column names, over the server's list only.
+            if MonitorStore.sessions-server && MonitorStore.sessions.length > 0: HorizontalLayout {
+                spacing: Metrics.s2;
+                height: 18px;
+
+                Rectangle {
+                    width: 8px;
+                }
+
+                for h in [{ t: "PID", w: 56px }, { t: "ROLE", w: 90px }, { t: "DATABASE", w: 100px }, { t: "STATE", w: 160px }]: Text {
+                    text: h.t;
+                    width: h.w;
+                    color: Theme.muted-fg;
+                    font-size: Metrics.text-xs;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+
+                Text {
+                    text: "STATEMENT";
+                    horizontal-stretch: 1;
+                    color: Theme.muted-fg;
+                    font-size: Metrics.text-xs;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+            }
+
+            for s[i] in MonitorStore.sessions: HorizontalLayout {
+                spacing: Metrics.s2;
+                height: 30px;
+
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+
+                    Rectangle {
+                        width: 8px;
+                        height: 8px;
+                        border-radius: 4px;
+                        background: s.state == "running" ? Theme.warning
+                            : s.state == "failed" ? Theme.destructive
+                            : s.state == "txn" ? Theme.primary : Theme.success;
+                    }
+                }
+
+                if MonitorStore.sessions-server: Text {
+                    text: s.pid;
+                    width: 56px;
+                    color: Theme.muted-fg;
+                    font-size: Metrics.text-xs;
+                    font-family: Metrics.font-mono;
+                    vertical-alignment: center;
+                }
+
+                if MonitorStore.sessions-server: Text {
+                    text: s.user;
+                    width: 90px;
+                    color: Theme.foreground;
+                    font-size: Metrics.text-sm;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                Text {
+                    text: s.database;
+                    width: MonitorStore.sessions-server ? 100px : 110px;
+                    color: Theme.foreground;
+                    font-size: Metrics.text-sm;
+                    font-family: Metrics.font-mono;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                Text {
+                    text: s.label;
+                    width: MonitorStore.sessions-server ? 160px : 150px;
+                    color: s.state == "running" ? Theme.warning
+                        : s.state == "failed" ? Theme.destructive : Theme.muted-fg;
+                    font-size: Metrics.text-xs;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                Text {
+                    text: s.sql;
+                    min-width: 0px;
+                    horizontal-stretch: 1;
+                    color: Theme.sidebar-fg;
+                    font-size: Metrics.text-xs;
+                    font-family: Metrics.font-mono;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+
+                    AppButton {
+                        label: "Cancel";
+                        variant: "outline";
+                        size: "sm";
+                        enabled: s.state == "running";
+                        tooltip: s.client == "" ? "Ask the server to stop this statement" : "Ask the server to stop this statement (" + s.client + ")";
+                        // By process id: the list is read again every
+                        // few seconds and its rows may move meanwhile.
+                        clicked => {
+                            if s.pid != "" {
+                                MonitorStore.cancel-pid(s.pid);
+                            } else {
+                                MonitorStore.cancel-session(i);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ── Settings ─────────────────────────────────────────────
+    Panel {
+        // Grows with its rows: heading, then 24 px a setting.
+        min-height: max(80px, 56px + MonitorStore.settings.length * 24px);
+
+        VerticalLayout {
+            alignment: start;
+            padding: Metrics.s3;
+            spacing: 4px;
+
+            HorizontalLayout {
+                height: 24px;
+
+                Heading {
+                    text: "SERVER SETTINGS";
+                    horizontal-stretch: 0;
+                    vertical-alignment: center;
+                }
+
+                Rectangle { }
+
+                AppButton {
+                    label: "Refresh";
+                    icon: "refresh";
+                    variant: "ghost";
+                    size: "sm";
+                    horizontal-stretch: 0;
+                    clicked => {
+                        MonitorStore.refresh-settings();
+                    }
+                }
+            }
+
+            if MonitorStore.settings.length == 0: Text {
+                text: MonitorStore.settings-note;
+                color: Theme.muted-fg;
+                font-size: Metrics.text-sm;
+                wrap: word-wrap;
+            }
+
+            for st in MonitorStore.settings: HorizontalLayout {
+                height: 20px;
+                spacing: Metrics.s2;
+
+                Text {
+                    text: st.name;
+                    width: 280px;
+                    color: Theme.muted-fg;
+                    font-size: Metrics.text-xs;
+                    font-family: Metrics.font-mono;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                Text {
+                    text: st.value;
+                    min-width: 0px;
+                    horizontal-stretch: 1;
+                    color: Theme.foreground;
+                    font-size: Metrics.text-xs;
+                    font-family: Metrics.font-mono;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+        }
+    }
+}
+
 // Live health of one server, read from its Prometheus endpoint, plus the prepared transactions
 // of the database the navigator points at.
 export component MonitorView inherits Rectangle {
@@ -375,7 +735,8 @@ export component MonitorView inherits Rectangle {
             }
         }
 
-        if root.state != "ready": VerticalLayout {
+        // No server picked yet, or the first reading still on its way.
+        if root.state == "" || root.state == "loading": VerticalLayout {
             vertical-stretch: 1;
             alignment: center;
             spacing: Metrics.s3;
@@ -392,49 +753,113 @@ export component MonitorView inherits Rectangle {
             }
 
             Text {
-                text: root.state == "no-endpoint" ? "No metrics endpoint for " + root.server
-                    : root.state == "loading" ? "Reading " + root.endpoint + "…"
-                    : root.state == "error" ? "Could not read " + root.endpoint
-                    : "Monitor";
+                text: root.state == "loading" ? "Reading " + root.endpoint + "…" : "Monitor";
                 color: Theme.foreground;
                 font-size: Metrics.text-md;
                 font-weight: 500;
                 horizontal-alignment: center;
             }
 
-            Text {
-                text: root.state == "no-endpoint"
-                    ? "NusaDB serves its metrics over Prometheus when started with --metrics-listen (for example --metrics-listen 127.0.0.1:9100). Add that address to this server to watch connections, query and error rates, stopped databases and backups here."
-                    : root.state == "error" ? root.error
-                    : root.state == "loading" ? ""
-                    : "Pick a server in the navigator to watch it.";
+            if root.state == "": Text {
+                text: "Pick a server in the navigator to watch it.";
                 color: Theme.muted-fg;
                 font-size: Metrics.text-sm;
                 horizontal-alignment: center;
                 wrap: word-wrap;
             }
+        }
 
-            if root.state == "no-endpoint" || root.state == "error": HorizontalLayout {
-                alignment: center;
-                spacing: Metrics.s2;
+        // No metrics to read: say why, and still show what SQL can tell.
+        if root.state == "no-endpoint" || root.state == "error": ScrollView {
+            vertical-stretch: 1;
+            viewport-width: self.visible-width;
 
-                if root.state == "error": AppButton {
-                    label: "Try again";
-                    variant: "outline";
-                    size: "sm";
-                    clicked => {
-                        root.retry();
+            VerticalLayout {
+                width: parent.visible-width;
+                alignment: start;
+                padding: Metrics.s3;
+                spacing: Metrics.s3;
+
+                Panel {
+                    HorizontalLayout {
+                        padding: Metrics.s3;
+                        spacing: Metrics.s3;
+
+                        VerticalLayout {
+                            alignment: start;
+                            horizontal-stretch: 0;
+
+                            Icon {
+                                name: "chart";
+                                tint: Theme.muted-fg;
+                                size: 18px;
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: start;
+                            spacing: Metrics.s1;
+                            horizontal-stretch: 1;
+
+                            Text {
+                                text: root.state == "error" ? "Could not read " + root.endpoint : "No metrics endpoint for " + root.server;
+                                color: Theme.foreground;
+                                font-size: Metrics.text-sm;
+                                font-weight: 500;
+                                wrap: word-wrap;
+                            }
+
+                            Text {
+                                text: root.state == "error" ? root.error
+                                    : "Connection, query and error rates, stopped databases and backups come from the server's Prometheus endpoint, served when NusaDB starts with --metrics-listen (for example 127.0.0.1:9100). The sessions and settings below need only a connection.";
+                                color: Theme.muted-fg;
+                                font-size: Metrics.text-xs;
+                                wrap: word-wrap;
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: start;
+                            horizontal-stretch: 0;
+
+                            HorizontalLayout {
+                                spacing: Metrics.s2;
+
+                                if root.state == "error": AppButton {
+                                    label: "Try again";
+                                    variant: "outline";
+                                    size: "sm";
+                                    clicked => {
+                                        root.retry();
+                                    }
+                                }
+
+                                AppButton {
+                                    label: root.state == "error" ? "Edit endpoint…" : "Set metrics endpoint…";
+                                    variant: root.state == "error" ? "ghost" : "outline";
+                                    size: "sm";
+                                    clicked => {
+                                        root.edit-endpoint();
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
 
-                AppButton {
-                    label: root.state == "error" ? "Edit endpoint…" : "Set metrics endpoint…";
-                    variant: root.state == "error" ? "ghost" : "primary";
-                    size: "sm";
-                    clicked => {
-                        root.edit-endpoint();
+                PreparedXacts {
+                    xacts: root.xacts;
+                    xacts-note: root.xacts-note;
+                    xacts-database: root.xacts-database;
+                    refresh-xacts => {
+                        root.refresh-xacts();
+                    }
+                    xact(i, action) => {
+                        root.xact(i, action);
                     }
                 }
+
+                SessionsAndSettings { }
             }
         }
 
@@ -974,303 +1399,19 @@ export component MonitorView inherits Rectangle {
                         }
                     }
 
-                    // ── Prepared transactions ────────────────────────────────────
-                    Panel {
-                        min-height: 120px;
-
-                        VerticalLayout {
-                            alignment: start;
-                            padding: Metrics.s3;
-                            spacing: Metrics.s2;
-
-                            HorizontalLayout {
-                                spacing: Metrics.s2;
-                                height: 24px;
-
-                                Heading {
-                                    text: "PREPARED TRANSACTIONS IN " + root.xacts-database;
-                                    horizontal-stretch: 0;
-                                }
-
-                                Rectangle { }
-
-                                AppButton {
-                                    label: "Refresh";
-                                    icon: "refresh";
-                                    variant: "ghost";
-                                    size: "sm";
-                                    horizontal-stretch: 0;
-                                    clicked => {
-                                        root.refresh-xacts();
-                                    }
-                                }
-                            }
-
-                            if root.xacts.length == 0: Text {
-                                text: root.xacts-note;
-                                color: Theme.muted-fg;
-                                font-size: Metrics.text-sm;
-                                wrap: word-wrap;
-                            }
-
-                            if root.xacts.length > 0: HorizontalLayout {
-                                height: 20px;
-
-                                Heading {
-                                    text: "GID";
-                                    width: 170px;
-                                }
-
-                                Heading {
-                                    text: "PREPARED";
-                                    width: 180px;
-                                }
-
-                                Heading {
-                                    text: "OWNER";
-                                    width: 110px;
-                                }
-
-                                Rectangle { }
-                            }
-
-                            for x[i] in root.xacts: HorizontalLayout {
-                                height: 30px;
-
-                                Text {
-                                    text: x.gid;
-                                    width: 170px;
-                                    color: Theme.foreground;
-                                    font-size: Metrics.text-sm;
-                                    font-family: Metrics.font-mono;
-                                    vertical-alignment: center;
-                                    overflow: elide;
-                                }
-
-                                Text {
-                                    text: x.prepared;
-                                    width: 180px;
-                                    color: Theme.muted-fg;
-                                    font-size: Metrics.text-xs;
-                                    vertical-alignment: center;
-                                    overflow: elide;
-                                }
-
-                                Text {
-                                    text: x.owner;
-                                    width: 110px;
-                                    color: Theme.muted-fg;
-                                    font-size: Metrics.text-xs;
-                                    font-family: Metrics.font-mono;
-                                    vertical-alignment: center;
-                                    overflow: elide;
-                                }
-
-                                Rectangle { }
-
-                                VerticalLayout {
-                                    alignment: center;
-
-                                    AppButton {
-                                        label: "Commit…";
-                                        variant: "outline";
-                                        size: "sm";
-                                        clicked => {
-                                            root.xact(i, "COMMIT");
-                                        }
-                                    }
-                                }
-
-                                Rectangle { width: Metrics.s1; }
-
-                                VerticalLayout {
-                                    alignment: center;
-
-                                    AppButton {
-                                        label: "Roll back…";
-                                        variant: "ghost";
-                                        size: "sm";
-                                        clicked => {
-                                            root.xact(i, "ROLLBACK");
-                                        }
-                                    }
-                                }
-                            }
-
+                    PreparedXacts {
+                        xacts: root.xacts;
+                        xacts-note: root.xacts-note;
+                        xacts-database: root.xacts-database;
+                        refresh-xacts => {
+                            root.refresh-xacts();
+                        }
+                        xact(i, action) => {
+                            root.xact(i, action);
                         }
                     }
 
-                    // Sessions over settings, each the full width: a statement or a setting's
-                    // value is read whole.
-                    VerticalLayout {
-                        spacing: Metrics.s3;
-
-                        // ── Studio's sessions ────────────────────────────────────
-                        Panel {
-                            min-height: max(120px, 96px + MonitorStore.sessions.length * 32px);
-
-                            VerticalLayout {
-                                alignment: start;
-                                padding: Metrics.s3;
-                                spacing: Metrics.s2;
-
-                                // The same 24 px header row as Server settings beside it.
-                                HorizontalLayout {
-                                    height: 24px;
-
-                                    Heading {
-                                        text: "SESSIONS OF THIS STUDIO";
-                                        vertical-alignment: center;
-                                    }
-                                }
-
-                                Text {
-                                    text: "NusaDB does not list the server's sessions, so these are the ones Studio holds, one per database.";
-                                    color: Theme.muted-fg;
-                                    font-size: Metrics.text-xs;
-                                    wrap: word-wrap;
-                                }
-
-                                if MonitorStore.sessions.length == 0: Text {
-                                    text: "None open yet: run something on this server.";
-                                    color: Theme.muted-fg;
-                                    font-size: Metrics.text-sm;
-                                }
-
-                                for s[i] in MonitorStore.sessions: HorizontalLayout {
-                                    spacing: Metrics.s2;
-                                    height: 30px;
-
-                                    VerticalLayout {
-                                        alignment: center;
-                                        horizontal-stretch: 0;
-
-                                        Rectangle {
-                                            width: 8px;
-                                            height: 8px;
-                                            border-radius: 4px;
-                                            background: s.state == "running" ? Theme.warning
-                                                : s.state == "txn" ? Theme.primary : Theme.success;
-                                        }
-                                    }
-
-                                    Text {
-                                        text: s.database;
-                                        width: 110px;
-                                        color: Theme.foreground;
-                                        font-size: Metrics.text-sm;
-                                        font-family: Metrics.font-mono;
-                                        vertical-alignment: center;
-                                        overflow: elide;
-                                    }
-
-                                    Text {
-                                        text: s.label;
-                                        width: 150px;
-                                        color: s.state == "running" ? Theme.warning : Theme.muted-fg;
-                                        font-size: Metrics.text-xs;
-                                        vertical-alignment: center;
-                                        overflow: elide;
-                                    }
-
-                                    Text {
-                                        text: s.sql;
-                                        min-width: 0px;
-                                        horizontal-stretch: 1;
-                                        color: Theme.sidebar-fg;
-                                        font-size: Metrics.text-xs;
-                                        font-family: Metrics.font-mono;
-                                        vertical-alignment: center;
-                                        overflow: elide;
-                                    }
-
-                                    VerticalLayout {
-                                        alignment: center;
-                                        horizontal-stretch: 0;
-
-                                        AppButton {
-                                            label: "Cancel";
-                                            variant: "outline";
-                                            size: "sm";
-                                            enabled: s.state == "running";
-                                            tooltip: "Ask the server to stop this statement";
-                                            clicked => {
-                                                MonitorStore.cancel-session(i);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        // ── Settings ─────────────────────────────────────────────
-                        Panel {
-                            // Grows with its rows: heading, then 24 px a setting.
-                            min-height: max(80px, 56px + MonitorStore.settings.length * 24px);
-
-                            VerticalLayout {
-                                alignment: start;
-                                padding: Metrics.s3;
-                                spacing: 4px;
-
-                                HorizontalLayout {
-                                    height: 24px;
-
-                                    Heading {
-                                        text: "SERVER SETTINGS";
-                                        horizontal-stretch: 0;
-                                        vertical-alignment: center;
-                                    }
-
-                                    Rectangle { }
-
-                                    AppButton {
-                                        label: "Refresh";
-                                        icon: "refresh";
-                                        variant: "ghost";
-                                        size: "sm";
-                                        horizontal-stretch: 0;
-                                        clicked => {
-                                            MonitorStore.refresh-settings();
-                                        }
-                                    }
-                                }
-
-                                if MonitorStore.settings.length == 0: Text {
-                                    text: MonitorStore.settings-note;
-                                    color: Theme.muted-fg;
-                                    font-size: Metrics.text-sm;
-                                    wrap: word-wrap;
-                                }
-
-                                for st in MonitorStore.settings: HorizontalLayout {
-                                    height: 20px;
-                                    spacing: Metrics.s2;
-
-                                    Text {
-                                        text: st.name;
-                                        width: 280px;
-                                        color: Theme.muted-fg;
-                                        font-size: Metrics.text-xs;
-                                        font-family: Metrics.font-mono;
-                                        vertical-alignment: center;
-                                        overflow: elide;
-                                    }
-
-                                    Text {
-                                        text: st.value;
-                                        min-width: 0px;
-                                        horizontal-stretch: 1;
-                                        color: Theme.foreground;
-                                        font-size: Metrics.text-xs;
-                                        font-family: Metrics.font-mono;
-                                        vertical-alignment: center;
-                                        overflow: elide;
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    SessionsAndSettings { }
 
                     // ── Raw metrics ──────────────────────────────────────────────
                     Panel {

@@ -1,7 +1,8 @@
 //! What each of Studio's own sessions is doing, for the Monitor's Sessions panel.
 //!
-//! NusaDB has no view of the server's sessions, so the Monitor can only
-//! show the sessions this Studio holds: one per database, with the statement it is running.
+//! A server from 0.1.0-beta.25 on lists every session itself (`nusadb_sessions`); an older one
+//! does not, and there the Monitor shows the sessions this Studio holds: one per database, with
+//! the statement it is running.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};

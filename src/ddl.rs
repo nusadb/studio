@@ -210,11 +210,17 @@ fn table_ddl(schema: &str, qualified: &str, bare: &str, info: &ObjectInfo) -> St
         }
     }
 
-    // NusaDB's trigger and policy catalogs key a table by its bare name, and refuse a schema
-    // qualifier in CREATE TRIGGER / CREATE POLICY (0A000) — so those name it unqualified.
+    // CREATE TRIGGER and CREATE POLICY take a table with its schema from 0.1.0-beta.25 on;
+    // before, they refused one (0A000) and found the bare name in public. A table in public
+    // keeps the bare name both accept; any other is named with its schema.
+    let on = if schema == "public" {
+        bare.to_owned()
+    } else {
+        qualified.to_owned()
+    };
     for t in &info.triggers {
         out.push_str(&format!(
-            "\n\n-- needs the function it calls to exist first\nCREATE TRIGGER {} {} {} ON {bare}\n    FOR EACH {}{}\n    {};",
+            "\n\n-- needs the function it calls to exist first\nCREATE TRIGGER {} {} {} ON {on}\n    FOR EACH {}{}\n    {};",
             quote_ident(&t.name),
             t.timing.to_uppercase(),
             t.events.to_uppercase().replace(',', " OR"),
@@ -224,7 +230,7 @@ fn table_ddl(schema: &str, qualified: &str, bare: &str, info: &ObjectInfo) -> St
         ));
         if !t.enabled {
             out.push_str(&format!(
-                "\nALTER TABLE {bare} DISABLE TRIGGER {};",
+                "\nALTER TABLE {on} DISABLE TRIGGER {};",
                 quote_ident(&t.name)
             ));
         }
@@ -236,7 +242,7 @@ fn table_ddl(schema: &str, qualified: &str, bare: &str, info: &ObjectInfo) -> St
         ));
         for p in &info.policies {
             out.push_str(&format!(
-                "\nCREATE POLICY {} ON {bare}{} FOR {} TO {}",
+                "\nCREATE POLICY {} ON {on}{} FOR {} TO {}",
                 quote_ident(&p.name),
                 if p.permissive { "" } else { " AS RESTRICTIVE" },
                 p.command,
@@ -362,6 +368,19 @@ mod tests {
             comment: Some("Orders".into()),
             ..ObjectInfo::default()
         }
+    }
+
+    #[test]
+    fn a_trigger_and_a_policy_outside_public_name_their_table_with_its_schema() {
+        let ddl = object_ddl(ObjectKind::Table, "sales", "orders", &orders());
+        assert!(
+            ddl.contains("CREATE TRIGGER \"trg\" BEFORE UPDATE ON \"sales\".\"orders\""),
+            "{ddl}"
+        );
+        assert!(
+            ddl.contains("CREATE POLICY \"own\" ON \"sales\".\"orders\" FOR SELECT"),
+            "{ddl}"
+        );
     }
 
     #[test]

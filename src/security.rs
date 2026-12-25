@@ -6,12 +6,14 @@
 //! - Roles live **inside each database**. Who may log in, and with which password, is the
 //!   server's `--auth-user` list; `CREATE ROLE … PASSWORD` is refused, so there is no password here.
 //! - Role attributes are `SUPERUSER`, `LOGIN`, `CREATEDB`, `CREATEROLE` and `INHERIT` (each with a
-//!   `NO` form). There is no `RENAME`, `CONNECTION LIMIT` or `VALID UNTIL`.
+//!   `NO` form). There is no `CONNECTION LIMIT` or `VALID UNTIL`. `ALTER ROLE … RENAME TO`
+//!   (0.1.0-beta.25 on) runs on its own, outside this set of changes.
 //! - Table privileges are `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, `REFERENCES` and
 //!   `TRIGGER`, each optionally `WITH GRANT OPTION`.
-//! - A policy's command and kind cannot be altered (`ALTER POLICY` takes `TO`, `USING` and `WITH
-//!   CHECK` only, and no `RENAME`), so changing those drops and recreates it. `CREATE POLICY`
-//!   takes a bare table name, so only tables in `public` can carry one.
+//! - A policy's command and kind cannot be altered (`ALTER POLICY` takes `TO`, `USING`, `WITH
+//!   CHECK` and, from 0.1.0-beta.25, `RENAME TO`), so changing those drops and recreates it. A
+//!   table outside `public` is named with its schema, which `CREATE POLICY` takes from
+//!   0.1.0-beta.25 on; one in `public` keeps the bare name an older server needs.
 //!
 //! Role and grant statements are transactional, so a whole set of changes runs in one
 //! transaction and either all of it lands or none of it does.
@@ -162,11 +164,20 @@ impl Policy {
         }
     }
 
+    /// The table as the policy statements name it: bare in `public`, with its schema elsewhere.
+    fn on(&self) -> String {
+        if self.schema == "public" {
+            quote_ident(&self.table)
+        } else {
+            format!("{}.{}", quote_ident(&self.schema), quote_ident(&self.table))
+        }
+    }
+
     fn create_sql(&self) -> String {
         let mut out = format!(
             "CREATE POLICY {} ON {}{} FOR {} TO {}",
             quote_ident(self.name.trim()),
-            quote_ident(&self.table),
+            self.on(),
             if self.permissive {
                 ""
             } else {
@@ -185,11 +196,7 @@ impl Policy {
     }
 
     fn drop_sql(&self, name: &str) -> String {
-        format!(
-            "DROP POLICY {} ON {}",
-            quote_ident(name),
-            quote_ident(&self.table)
-        )
+        format!("DROP POLICY {} ON {}", quote_ident(name), self.on())
     }
 
     /// The table the policy is on, as the matrix and the RLS list key it.
@@ -199,24 +206,109 @@ impl Policy {
     }
 }
 
-/// Role names in a comma-separated list, trimmed, `PUBLIC` dropped (it is the empty list).
+/// Role names in a comma-separated list, trimmed. The empty list is `PUBLIC`, and so is any list
+/// that names it: a policy for `PUBLIC` applies to every role, so the names beside it add nothing
+/// (from 0.1.0-beta.26 the server drops them with a warning).
 #[must_use]
 pub fn split_roles(roles: &str) -> Vec<String> {
-    roles
+    let names: Vec<String> = roles
         .split(',')
         .map(str::trim)
-        .filter(|r| !r.is_empty() && !r.eq_ignore_ascii_case(PUBLIC))
+        .filter(|r| !r.is_empty())
         .map(str::to_owned)
-        .collect()
+        .collect();
+    if names.iter().any(|r| r.eq_ignore_ascii_case(PUBLIC)) {
+        return Vec::new();
+    }
+    names
 }
 
 /// A role name as a grantee: the keyword for `PUBLIC`, quoted otherwise (`nusadb-root`).
-fn grantee(name: &str) -> String {
+#[must_use]
+pub fn grantee(name: &str) -> String {
     if name.eq_ignore_ascii_case(PUBLIC) {
         "PUBLIC".to_owned()
     } else {
         quote_ident(name)
     }
+}
+
+/// The superuser every NusaDB database starts with; an export never creates it.
+pub const BOOTSTRAP_ROLE: &str = "nusadb-root";
+
+/// Roles and grants of a database as statements that recreate them in an empty one, for a
+/// SQL export: the roles and their memberships (to run before the tables) and the table grants
+/// (to run after them), with `schema` keeping only the grants on that schema. Row-level
+/// security is left out: the table DDL carries it. What a statement cannot recreate comes back
+/// as notes: a server that hides role attributes from this role.
+#[must_use]
+pub fn export_script(
+    read: &Security,
+    schema: Option<&str>,
+) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let made = |name: &str| !name.eq_ignore_ascii_case(PUBLIC) && name != BOOTSTRAP_ROLE;
+    let mut notes = Vec::new();
+    let mut roles = Vec::new();
+    if read.roles_readable {
+        for r in read.roles.iter().filter(|r| made(&r.name)) {
+            let attrs = r.attributes(None);
+            roles.push(format!(
+                "CREATE ROLE {}{}{}",
+                quote_ident(&r.name),
+                if attrs.is_empty() { "" } else { " " },
+                attrs.join(" ")
+            ));
+        }
+        for m in &read.members {
+            roles.push(format!(
+                "GRANT {} TO {}{}",
+                quote_ident(&m.role),
+                quote_ident(&m.member),
+                if m.admin { " WITH ADMIN OPTION" } else { "" }
+            ));
+        }
+    } else {
+        notes.push(
+            "roles: only a superuser may read their attributes, so the roles are not created"
+                .to_owned(),
+        );
+    }
+    let mut grouped: BTreeMap<(String, String, String, bool), Vec<&str>> = BTreeMap::new();
+    for ((who, on_schema, table, p), grant) in &read.grants {
+        if *grant == Grant::None || who == BOOTSTRAP_ROLE || schema.is_some_and(|s| s != on_schema)
+        {
+            continue;
+        }
+        grouped
+            .entry((
+                who.clone(),
+                on_schema.clone(),
+                table.clone(),
+                *grant == Grant::WithGrantOption,
+            ))
+            .or_default()
+            .push(PRIVILEGES[*p]);
+    }
+    let mut grants: Vec<String> = grouped
+        .iter()
+        .map(|((who, on_schema, table, option), privs)| {
+            format!(
+                "GRANT {} ON {}.{} TO {}{}",
+                privs.join(", "),
+                quote_ident(on_schema),
+                quote_ident(table),
+                grantee(who),
+                if *option { " WITH GRANT OPTION" } else { "" }
+            )
+        })
+        .collect();
+    grants.extend(
+        read.other_grant_sql
+            .iter()
+            .filter(|(on_schema, _)| schema.is_none_or(|s| s == on_schema))
+            .map(|(_, sql)| sql.clone()),
+    );
+    (roles, grants, notes)
 }
 
 /// Everything about access to one database, as read or as edited.
@@ -240,6 +332,9 @@ pub struct Security {
     /// some columns of a table (`SELECT (email) on public.customers`) and `USAGE` or `CREATE`
     /// on a schema. Read only (0.1.0-beta.22 on).
     pub other_grants: Vec<(String, String)>,
+    /// The same grants as statements, each with the schema it is on, for a SQL export; the ones
+    /// every database makes on its own are left out.
+    pub other_grant_sql: Vec<(String, String)>,
 }
 
 impl Security {
@@ -317,13 +412,6 @@ impl Security {
             if !names.insert((p.table_key(), name.to_lowercase())) {
                 return Err(format!("Two policies on {} are called {name}.", p.table));
             }
-            if p.original.is_none() && p.schema != "public" {
-                return Err(format!(
-                    "{}.{} is outside public: NusaDB's CREATE POLICY takes a bare table name, so \
-                     only tables in public can carry a policy.",
-                    p.schema, p.table
-                ));
-            }
             if !COMMANDS.contains(&p.command.as_str()) {
                 return Err(format!("Policy {name} has an unknown command."));
             }
@@ -371,7 +459,6 @@ pub fn changes(before: &Security, after: &Security) -> Result<Vec<String>, Strin
             Some(now)
                 if now.command != old.command
                     || now.permissive != old.permissive
-                    || now.name.trim() != old.name
                     // ALTER POLICY cannot take an expression away, only replace it.
                     || (now.using.trim().is_empty() && !old.using.trim().is_empty())
                     || (now.check.trim().is_empty() && !old.check.trim().is_empty()) =>
@@ -380,6 +467,16 @@ pub fn changes(before: &Security, after: &Security) -> Result<Vec<String>, Strin
                 create.push(now.create_sql());
             },
             Some(now) => {
+                // A new name first, so the other changes find the policy under it.
+                let name = now.name.trim();
+                if name != old.name {
+                    alter.push(format!(
+                        "ALTER POLICY {} ON {} RENAME TO {}",
+                        quote_ident(&old.name),
+                        old.on(),
+                        quote_ident(name)
+                    ));
+                }
                 let mut parts = Vec::new();
                 if split_roles(&now.roles) != split_roles(&old.roles) {
                     parts.push(format!("TO {}", now.to_clause()));
@@ -393,8 +490,8 @@ pub fn changes(before: &Security, after: &Security) -> Result<Vec<String>, Strin
                 if !parts.is_empty() {
                     alter.push(format!(
                         "ALTER POLICY {} ON {} {}",
-                        quote_ident(&old.name),
-                        quote_ident(&old.table),
+                        quote_ident(name),
+                        old.on(),
                         parts.join(" ")
                     ));
                 }
@@ -551,8 +648,9 @@ pub fn changes(before: &Security, after: &Security) -> Result<Vec<String>, Strin
         ));
     }
 
-    out.extend(create);
+    // Renames and other changes in place first: a new policy may take a name one of them gives up.
     out.extend(alter);
+    out.extend(create);
     Ok(out)
 }
 
@@ -729,18 +827,6 @@ mod tests {
                 .contains("letters, digits")
         );
 
-        let mut after = base();
-        let mut p = after.policies[0].clone();
-        p.original = None;
-        p.name = "other".into();
-        p.schema = "sales".into();
-        after.policies.push(p);
-        assert!(
-            changes(&base(), &after)
-                .unwrap_err()
-                .contains("outside public")
-        );
-
         // NusaDB refuses a policy with neither clause (0A000); every other mix is accepted.
         let mut after = base();
         after.policies[0].using = String::new();
@@ -748,6 +834,113 @@ mod tests {
             changes(&base(), &after)
                 .unwrap_err()
                 .contains("USING or a WITH CHECK")
+        );
+    }
+
+    #[test]
+    fn an_export_recreates_the_roles_and_grants_but_not_the_bootstrap_role() {
+        let mut read = Security {
+            roles_readable: true,
+            ..Security::default()
+        };
+        let mut dev = Role::new("dev");
+        dev.login = true;
+        dev.exists = true;
+        let mut root = Role::new(BOOTSTRAP_ROLE);
+        root.superuser = true;
+        root.exists = true;
+        read.roles = vec![root, dev];
+        read.members.insert(Membership {
+            role: "readers".into(),
+            member: "dev".into(),
+            admin: false,
+        });
+        read.set_grant("dev", &orders(), 0, Grant::Granted);
+        read.set_grant("dev", &orders(), 1, Grant::Granted);
+        read.set_grant(PUBLIC, &orders(), 0, Grant::WithGrantOption);
+        read.set_grant(BOOTSTRAP_ROLE, &orders(), 0, Grant::Granted);
+        read.other_grant_sql.push((
+            "public".into(),
+            "GRANT SELECT (\"email\") ON \"public\".\"customers\" TO \"dev\"".into(),
+        ));
+        let (roles, grants, notes) = export_script(&read, None);
+        assert_eq!(
+            roles,
+            ["CREATE ROLE \"dev\" LOGIN", "GRANT \"readers\" TO \"dev\""]
+        );
+        assert_eq!(
+            grants,
+            [
+                "GRANT SELECT, INSERT ON \"public\".\"orders\" TO \"dev\"",
+                "GRANT SELECT ON \"public\".\"orders\" TO PUBLIC WITH GRANT OPTION",
+                "GRANT SELECT (\"email\") ON \"public\".\"customers\" TO \"dev\"",
+            ]
+        );
+        assert!(notes.is_empty());
+        let (_, other_schema, _) = export_script(&read, Some("sales"));
+        assert!(other_schema.is_empty(), "only the exported schema's grants");
+        read.roles_readable = false;
+        let (roles, _, notes) = export_script(&read, None);
+        assert!(roles.is_empty());
+        assert!(notes[0].starts_with("roles:"));
+    }
+
+    #[test]
+    fn a_role_list_that_names_public_is_public() {
+        assert!(split_roles("").is_empty());
+        assert!(split_roles("public").is_empty());
+        assert!(split_roles("app, PUBLIC").is_empty());
+        assert_eq!(split_roles(" app , readers "), ["app", "readers"]);
+        let p = Policy {
+            schema: "public".into(),
+            table: "orders".into(),
+            name: "all".into(),
+            command: "ALL".into(),
+            roles: "app, public".into(),
+            using: String::new(),
+            check: String::new(),
+            permissive: true,
+            original: None,
+        };
+        assert_eq!(p.to_clause(), "PUBLIC");
+    }
+
+    #[test]
+    fn a_policy_is_renamed_in_place_and_named_with_its_schema_outside_public() {
+        let mut after = base();
+        after.policies[0].name = "mine".into();
+        after.policies[0].using = "amount > 5".into();
+        assert_eq!(
+            changes(&base(), &after).unwrap(),
+            vec![
+                "ALTER POLICY \"own\" ON \"orders\" RENAME TO \"mine\"",
+                "ALTER POLICY \"mine\" ON \"orders\" USING (amount > 5)",
+            ]
+        );
+        // A new policy may take the name another has just given up.
+        let mut after = base();
+        after.policies[0].name = "mine".into();
+        let mut p = base().policies[0].clone();
+        p.original = None;
+        after.policies.push(p);
+        assert_eq!(
+            changes(&base(), &after).unwrap(),
+            vec![
+                "ALTER POLICY \"own\" ON \"orders\" RENAME TO \"mine\"",
+                "CREATE POLICY \"own\" ON \"orders\" FOR SELECT TO \"analyst\" USING (amount > 0)",
+            ]
+        );
+        let mut after = base();
+        let mut p = after.policies[0].clone();
+        p.original = None;
+        p.name = "other".into();
+        p.schema = "sales".into();
+        after.policies.push(p);
+        assert_eq!(
+            changes(&base(), &after).unwrap(),
+            vec![
+                "CREATE POLICY \"other\" ON \"sales\".\"orders\" FOR SELECT TO \"analyst\" USING (amount > 0)"
+            ]
         );
     }
 

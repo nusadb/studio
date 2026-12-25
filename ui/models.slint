@@ -364,12 +364,17 @@ export struct MonServer {
 
 // One of Studio's own sessions to the watched server.
 export struct MonSession {
+    // Empty for one of Studio's own sessions read without the server's list.
+    pid: string,
+    user: string,
     database: string,
-    // "running" | "txn" | "idle"
+    // "running" | "txn" | "failed" | "idle"
     state: string,
     // "Running 3.2 s", "Idle 2 min"
     label: string,
     sql: string,
+    // Its client's address, for the tooltip.
+    client: string,
 }
 
 // A server setting read with SHOW.

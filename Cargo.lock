@@ -3351,9 +3351,9 @@ dependencies = [
 
 [[package]]
 name = "nusadb"
-version = "0.1.2"
+version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a4ed36e8adb1cf3f54290354bf641a726ba39b8706971b4975e3f24623da8e80"
+checksum = "8a3bad20f121e42809083ee4325ea16b57d30ee9db9901c47c7ce6d5ba54cce7"
 dependencies = [
  "base64",
  "hmac",

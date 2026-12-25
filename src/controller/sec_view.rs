@@ -5,6 +5,7 @@ use std::rc::Rc;
 
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
+use super::object_view::Prompt;
 use super::{AppWindow, Controller, Pending, explain, first_line, on_ui, sync_model};
 use crate::backend::{RunReport, StatementOutcome, Target};
 use crate::model::Environment;
@@ -407,14 +408,6 @@ impl Controller {
                     .to_owned(),
                 label(schema, name),
             ),
-            Some((schema, name)) if schema != "public" => (
-                false,
-                format!(
-                    "{schema}.{name} is outside public. NusaDB's CREATE POLICY takes a bare table \
-                     name and resolves it in public only, so a policy cannot be added here yet."
-                ),
-                label(schema, name),
-            ),
             Some((schema, name)) => (true, String::new(), label(schema, name)),
             None => (false, String::new(), String::new()),
         };
@@ -717,8 +710,25 @@ impl Controller {
             .as_ref()
             .is_some_and(|s| s.loaded == s.edit);
         if clean {
-            self.security.replace(None);
-            self.security_follow(window);
+            // On screen for the database it shows: read again, keeping the role and table
+            // picked. Otherwise forget it, and the next visit reads afresh.
+            let shown = self
+                .security
+                .borrow()
+                .as_ref()
+                .map(|s| (s.server, s.database.clone()))
+                .filter(|key| self.target.borrow().as_ref() == Some(key));
+            match shown {
+                Some((server, database))
+                    if window.get_screen() == "security" && !window.get_sec_applying() =>
+                {
+                    self.security_load(window, server, &database);
+                },
+                _ => {
+                    self.security.replace(None);
+                    self.security_follow(window);
+                },
+            }
         }
         if self.erd.borrow().is_some() {
             self.erd.replace(None);
@@ -728,6 +738,54 @@ impl Controller {
 
     pub(super) fn security_revert(&self, window: &AppWindow) {
         self.security_change(window, true, |s| s.edit = s.loaded.clone());
+    }
+
+    /// Rename the selected role on the server at once (0.1.0-beta.25 on). Its grants,
+    /// memberships, policies and owned objects follow the name there, so it runs by itself:
+    /// with edits waiting, those are applied or reverted first.
+    pub(super) fn security_rename_role(&self, window: &AppWindow) {
+        let picked = {
+            let guard = self.security.borrow();
+            let Some(s) = guard.as_ref() else {
+                return;
+            };
+            let Some(role) = s.role.clone().filter(|r| r != PUBLIC) else {
+                return;
+            };
+            if !s.loaded.roles.iter().any(|r| r.name == role) {
+                // A role not created yet is renamed by dropping it and adding it again.
+                self.toast(window, "Apply the new role first, then rename it.", true);
+                return;
+            }
+            if s.edit != s.loaded {
+                self.toast(
+                    window,
+                    "Apply or revert the changes first: a rename runs on its own.",
+                    true,
+                );
+                return;
+            }
+            (s.server, s.database.clone(), role)
+        };
+        let (server, database, role) = picked;
+        self.prompt_open(
+            window,
+            Prompt::RenameRole(server, database, role.clone()),
+            &format!("Rename role {role}"),
+            "Its grants, memberships, policies and the objects it owns follow the new name. A \
+             login needs the new name from now on.",
+            &role,
+            "",
+            "Rename",
+        );
+    }
+
+    /// Read the security again and select `role`.
+    pub(super) fn security_reload_as(&self, window: &AppWindow, role: &str) {
+        if let Some(s) = self.security.borrow_mut().as_mut() {
+            s.role = Some(role.to_owned());
+        }
+        self.security_reload(window);
     }
 
     pub(super) fn security_reload(&self, window: &AppWindow) {

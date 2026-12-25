@@ -43,6 +43,10 @@ export global MonitorStore {
     in-out property <string> health: "ok";
     in-out property <[string]> issues;
     in-out property <[MonSession]> sessions;
+    // The server lists its sessions (0.1.0-beta.25 on): every one the role may see, not only
+    // Studio's.
+    in-out property <bool> sessions-server;
+    in-out property <string> sessions-note;
     in-out property <[MonSetting]> settings;
     in-out property <string> settings-note;
     in-out property <string> raw;
@@ -66,6 +70,8 @@ export global MonitorStore {
     callback pick-window(int);
     callback pick-metric(int);
     callback cancel-session(int);
+    // Stop the statement of the server session with this process id.
+    callback cancel-pid(string);
     callback refresh-settings();
     callback copy-raw();
 }

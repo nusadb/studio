@@ -7,7 +7,7 @@ use std::time::Instant;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 use super::{AppWindow, Controller, Pending, ago, explain, on_ui, unix_now};
-use crate::backend::{RunReport, StatementOutcome};
+use crate::backend::{RunReport, StatementOutcome, Target};
 use crate::metrics::{self, Series, Snapshot};
 use crate::ui::{
     MonDb, MonLine, MonServer, MonSession, MonSetting, MonTile, MonXact, MonitorStore,
@@ -23,7 +23,11 @@ type Line = (String, Vec<(f64, f64)>, bool);
 
 /// Servers the chart sets side by side at most: one per series colour.
 const COMPARE_MAX: usize = 8;
-/// Settings read with SHOW for the Settings panel; the empty ones are left out.
+/// Parameters 0.1.0-beta.25 answers to on their own but leaves out of `SHOW ALL`; from beta.26 the
+/// list holds them, and a name it already gave is not asked again.
+const OUTSIDE_SHOW_ALL: [&str; 3] = ["TimeZone", "transaction_isolation", "work_mem"];
+/// Settings read with a `SHOW` each when `SHOW ALL` does not give them (it lists fewer, and
+/// a server before 0.1.0-beta.25 has none); the empty ones and the unknown ones are left out.
 const SETTINGS: [&str; 12] = [
     "server_version",
     "server_encoding",
@@ -108,8 +112,17 @@ pub(super) struct MonitorState {
     last_poll: Option<Instant>,
     /// The last reading as Prometheus text.
     raw: String,
-    /// The databases of the Sessions panel, row for row.
-    sessions: Vec<String>,
+    /// What each row of the Sessions panel cancels: a server process id, or the database of
+    /// one of Studio's own sessions.
+    sessions: Vec<SessionRow>,
+    /// The server's own list of its sessions, when it has one: `None` until read, and for a
+    /// server without the list.
+    server_sessions: Option<Vec<crate::backend::ServerSession>>,
+    /// Whether the server lists its sessions; `None` until asked.
+    lists_sessions: Option<bool>,
+    /// When the list was last asked for, and whether an answer is still to come.
+    sessions_asked: Option<Instant>,
+    sessions_pending: bool,
     /// gids of the prepared transactions shown, row for row.
     xacts: Vec<String>,
     /// The database those were read from.
@@ -131,9 +144,61 @@ impl MonitorState {
             last_poll: None,
             raw: String::new(),
             sessions: Vec::new(),
+            server_sessions: None,
+            lists_sessions: None,
+            sessions_asked: None,
+            sessions_pending: false,
             xacts: Vec::new(),
             xacts_db: None,
         }
+    }
+}
+
+/// A row of the Sessions panel: what its Cancel stops.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SessionRow {
+    /// A session of the server, by process id.
+    Server(i64),
+    /// One of Studio's sessions, by database: a server without a list of its sessions.
+    Own(String),
+}
+
+/// How often the server's list of sessions is read: each reading is one statement the
+/// server counts, so not at every tick.
+const SESSIONS_EVERY: f64 = 3.0;
+
+/// The panel's row for a session the server lists.
+fn server_session_row(s: &crate::backend::ServerSession) -> MonSession {
+    let since = |secs: Option<f64>| secs.map(|s| span(s.max(0.0))).unwrap_or_default();
+    let (state, label) = match s.state.as_str() {
+        "active" => ("running", format!("Running {}", since(s.query_secs))),
+        "idle in transaction" => (
+            "txn",
+            format!("In transaction, open {}", since(s.xact_secs)),
+        ),
+        "idle in transaction (aborted)" => (
+            "failed",
+            format!("Failed transaction, open {}", since(s.xact_secs)),
+        ),
+        _ => ("idle", format!("Idle {}", since(s.query_secs))),
+    };
+    MonSession {
+        pid: s.pid.to_string().into(),
+        user: s.user.as_str().into(),
+        database: s.database.as_str().into(),
+        state: state.into(),
+        label: label.trim_end().into(),
+        sql: s
+            .query
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .into(),
+        client: if s.client.is_empty() {
+            "a local session".into()
+        } else {
+            s.client.as_str().into()
+        },
     }
 }
 
@@ -239,41 +304,38 @@ impl Controller {
                 .get(&server)
                 .map(|f| (f.history.clone(), f.last.clone()))
                 .unwrap_or_default();
-            self.monitor.replace((!url.is_empty()).then(|| {
-                let mut m = MonitorState::new(server, url.clone());
-                for (_, [queries, errors, active, connections]) in &seen {
-                    m.queries.push(*queries);
-                    m.errors.push(*errors);
-                    m.active.push(*active);
-                    m.connections.push(*connections);
-                }
-                m.history = seen;
-                // The first reading of its own then already has rates to show.
-                m.last = last;
-                m
-            }));
+            let mut m = MonitorState::new(server, url.clone());
+            for (_, [queries, errors, active, connections]) in &seen {
+                m.queries.push(*queries);
+                m.errors.push(*errors);
+                m.active.push(*active);
+                m.connections.push(*connections);
+            }
+            m.history = seen;
+            // The first reading of its own then already has rates to show.
+            m.last = last;
+            self.monitor.replace(Some(m));
+            // Sessions, settings and prepared transactions come over SQL, so a server without a
+            // metrics endpoint still shows them.
             if url.is_empty() {
                 window.set_mon_state("no-endpoint".into());
-                return;
+            } else {
+                window.set_mon_state("loading".into());
+                let store = window.global::<MonitorStore>();
+                store.set_issues(ModelRc::new(VecModel::<SharedString>::default()));
+                store.set_health("ok".into());
+                self.monitor_chart(window);
+                self.monitor_poll(window);
             }
-            window.set_mon_state("loading".into());
-            let store = window.global::<MonitorStore>();
-            store.set_issues(ModelRc::new(VecModel::<SharedString>::default()));
-            store.set_health("ok".into());
-            self.monitor_chart(window);
-            self.monitor_poll(window);
             self.monitor_xacts(window);
             self.monitor_settings(window);
             self.monitor_sessions(window);
             return;
         }
         // Same server, but the navigator may have moved to another of its databases.
-        let target = self.target.borrow().clone();
-        let stale = self
-            .monitor
-            .borrow()
-            .as_ref()
-            .is_some_and(|m| m.xacts_db != target);
+        let stale = self.monitor.borrow().as_ref().is_some_and(|m| {
+            m.xacts_db.as_ref().map(|(_, db)| db.clone()) != self.monitor_database(m.server)
+        });
         if stale {
             self.monitor_xacts(window);
         }
@@ -539,14 +601,42 @@ impl Controller {
         store.set_servers(ModelRc::new(VecModel::from(shown)));
     }
 
-    /// Studio's own sessions to the watched server.
+    /// The watched server's sessions: the server's own list when it has one, read every few
+    /// seconds on a connection of its own; otherwise the sessions Studio holds.
     pub(super) fn monitor_sessions(&self, window: &AppWindow) {
+        self.monitor_ask_sessions(window);
         let mut guard = self.monitor.borrow_mut();
         let Some(m) = guard.as_mut() else {
             return;
         };
+        let store = window.global::<MonitorStore>();
+        if let Some(listed) = &m.server_sessions {
+            m.sessions = listed.iter().map(|s| SessionRow::Server(s.pid)).collect();
+            let rows: Vec<MonSession> = listed.iter().map(server_session_row).collect();
+            store.set_sessions_server(true);
+            store.set_sessions_note(
+                "Every session of the server your role may see: a superuser sees them all, \
+                 another role those of its database under itself or the roles it inherits."
+                    .into(),
+            );
+            store.set_sessions(ModelRc::new(VecModel::from(rows)));
+            return;
+        }
+        store.set_sessions_server(false);
+        store.set_sessions_note(
+            if m.lists_sessions == Some(false) {
+                "This server does not list its sessions (it came before 0.1.0-beta.25), so \
+                 these are the ones Studio holds, one per database."
+            } else {
+                "The ones Studio holds, one per database, until the server's list is read."
+            }
+            .into(),
+        );
         let list = crate::activity::of(m.server);
-        m.sessions = list.iter().map(|(db, _)| db.clone()).collect();
+        m.sessions = list
+            .iter()
+            .map(|(db, _)| SessionRow::Own(db.clone()))
+            .collect();
         let rows: Vec<MonSession> = list
             .iter()
             .map(|(db, a)| {
@@ -566,48 +656,166 @@ impl Controller {
                         .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
                         .unwrap_or_default()
                         .into(),
+                    ..MonSession::default()
                 }
             })
             .collect();
-        window
-            .global::<MonitorStore>()
-            .set_sessions(ModelRc::new(VecModel::from(rows)));
+        store.set_sessions(ModelRc::new(VecModel::from(rows)));
+    }
+
+    /// The database the Monitor reads the watched server through: the navigator's when it is
+    /// on that server, else the profile's.
+    fn monitor_database(&self, server: u32) -> Option<String> {
+        match self.target.borrow().as_ref() {
+            Some((s, db)) if *s == server => Some(db.clone()),
+            _ => self
+                .store
+                .borrow()
+                .get(server)
+                .map(|p| p.params.database.clone()),
+        }
+    }
+
+    /// Ask the server for its sessions when due, unless it has said it has no such list.
+    fn monitor_ask_sessions(&self, window: &AppWindow) {
+        let server = {
+            let guard = self.monitor.borrow();
+            let Some(m) = guard.as_ref() else {
+                return;
+            };
+            let due = m
+                .sessions_asked
+                .is_none_or(|at| at.elapsed().as_secs_f64() >= SESSIONS_EVERY);
+            if m.sessions_pending || m.lists_sessions == Some(false) || !due {
+                return;
+            }
+            m.server
+        };
+        // Only a server Studio is connected to: the Monitor does not log in on its own.
+        if crate::activity::of(server).is_empty() && self.tree.borrow().databases(server).is_none()
+        {
+            return;
+        }
+        let Some(target) = self
+            .monitor_database(server)
+            .and_then(|db| self.target_for(server, &db))
+        else {
+            return;
+        };
+        if let Some(m) = self.monitor.borrow_mut().as_mut() {
+            m.sessions_asked = Some(Instant::now());
+            m.sessions_pending = true;
+        }
+        let weak = window.as_weak();
+        self.backend.server_sessions(
+            target,
+            Box::new(move |result| {
+                on_ui(&weak, move |c, w| {
+                    {
+                        let mut guard = c.monitor.borrow_mut();
+                        let Some(m) = guard.as_mut().filter(|m| m.server == server) else {
+                            return;
+                        };
+                        m.sessions_pending = false;
+                        match result {
+                            Ok(Some(list)) => {
+                                m.lists_sessions = Some(true);
+                                m.server_sessions = Some(list);
+                            },
+                            Ok(None) => {
+                                m.lists_sessions = Some(false);
+                                m.server_sessions = None;
+                            },
+                            // A failed reading keeps the last list; the next one may work.
+                            Err(_) => {},
+                        }
+                    }
+                    if w.get_screen() == "monitor" {
+                        c.monitor_sessions(w);
+                    }
+                });
+            }),
+        );
     }
 
     /// Cancel the statement running on the session at `row`.
     pub(super) fn monitor_cancel(&self, window: &AppWindow, row: i32) {
-        let Some((server, database)) = self.monitor.borrow().as_ref().and_then(|m| {
+        let Some((server, picked)) = self.monitor.borrow().as_ref().and_then(|m| {
             usize::try_from(row)
                 .ok()
                 .and_then(|r| m.sessions.get(r))
-                .map(|db| (m.server, db.clone()))
+                .map(|s| (m.server, s.clone()))
         }) else {
             return;
         };
-        if let Some(target) = self.target_for(server, &database) {
-            self.backend.cancel(&target);
-            self.toast(
-                window,
-                &format!("Asked the server to cancel the statement on {database}"),
-                false,
-            );
+        match picked {
+            SessionRow::Own(database) => {
+                if let Some(target) = self.target_for(server, &database) {
+                    self.backend.cancel(&target);
+                    self.toast(
+                        window,
+                        &format!("Asked the server to cancel the statement on {database}"),
+                        false,
+                    );
+                }
+            },
+            SessionRow::Server(pid) => self.monitor_cancel_pid(window, pid),
         }
     }
 
-    /// Read the server settings for the Settings panel.
+    /// Stop the statement of the watched server's session `pid`.
+    pub(super) fn monitor_cancel_pid(&self, window: &AppWindow, pid: i64) {
+        let Some(server) = self.monitor.borrow().as_ref().map(|m| m.server) else {
+            return;
+        };
+        let Some(target) = self
+            .monitor_database(server)
+            .and_then(|db| self.target_for(server, &db))
+        else {
+            return;
+        };
+        let weak = window.as_weak();
+        self.backend.cancel_server_session(
+            target,
+            pid,
+            Box::new(move |result| {
+                on_ui(&weak, move |c, w| {
+                    match result {
+                        Ok(true) => c.toast(
+                            w,
+                            &format!("Asked session {pid} to stop its statement"),
+                            false,
+                        ),
+                        // Gone, or already finished: nothing to stop.
+                        Ok(false) => c.toast(
+                            w,
+                            &format!("Session {pid} has no statement to stop any more"),
+                            false,
+                        ),
+                        Err(e) => c.toast(w, &e, true),
+                    }
+                    // Read the list again at once to show the change.
+                    if let Some(m) = c.monitor.borrow_mut().as_mut() {
+                        m.sessions_asked = None;
+                    }
+                    c.monitor_sessions(w);
+                });
+            }),
+        );
+    }
+
+    /// Read the server settings for the Settings panel: `SHOW ALL` where the server has it
+    /// (0.1.0-beta.25 on), then one `SHOW` of its own for each of [`SETTINGS`] it leaves out,
+    /// so a parameter one server does not know does not stop the others being read.
     pub(super) fn monitor_settings(&self, window: &AppWindow) {
         let store = window.global::<MonitorStore>();
         let Some(server) = self.monitor.borrow().as_ref().map(|m| m.server) else {
             return;
         };
-        let database = match self.target.borrow().as_ref() {
-            Some((s, db)) if *s == server => db.clone(),
-            _ => match self.store.borrow().get(server) {
-                Some(p) => p.params.database.clone(),
-                None => return,
-            },
-        };
-        let Some(target) = self.target_for(server, &database) else {
+        let target = self
+            .monitor_database(server)
+            .and_then(|db| self.target_for(server, &db));
+        let Some(target) = target else {
             store.set_settings(ModelRc::new(VecModel::<MonSetting>::default()));
             store.set_settings_note("Connect to this server to read its settings.".into());
             return;
@@ -615,40 +823,87 @@ impl Controller {
         store.set_settings_note("Reading…".into());
         let weak = window.as_weak();
         self.backend.run(
-            target,
-            SETTINGS.iter().map(|s| format!("SHOW {s}")).collect(),
+            target.clone(),
+            vec!["SHOW ALL".to_owned()],
             Box::new(move |result| {
-                on_ui(&weak, move |_, w| {
-                    let store = w.global::<MonitorStore>();
-                    let report = match result {
-                        Ok(r) => r,
-                        Err(e) => {
-                            store.set_settings_note(e.into());
-                            return;
-                        },
-                    };
-                    let rows: Vec<MonSetting> = SETTINGS
-                        .iter()
-                        .zip(&report.statements)
-                        .filter_map(|(name, s)| match &s.outcome {
-                            StatementOutcome::Done { result, .. } => result
-                                .rows
-                                .first()
-                                .and_then(|r| r.first().cloned().flatten())
-                                .filter(|v| !v.is_empty())
-                                .map(|v| MonSetting {
-                                    name: (*name).into(),
-                                    value: readable(&v).into(),
-                                }),
-                            StatementOutcome::Failed { .. } => None,
-                        })
-                        .collect();
-                    store.set_settings_note(if rows.is_empty() {
-                        "The server answered no settings.".into()
-                    } else {
-                        SharedString::new()
-                    });
-                    store.set_settings(ModelRc::new(VecModel::from(rows)));
+                // Name and value of every parameter SHOW ALL gave; none from an older server.
+                let all: Vec<(String, String)> = result
+                    .ok()
+                    .and_then(|r| r.last_result().cloned())
+                    .map(|r| {
+                        r.rows
+                            .iter()
+                            .filter_map(|row| {
+                                let name = row.first().cloned().flatten()?;
+                                let value = row.get(1).cloned().flatten().unwrap_or_default();
+                                Some((name, value))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                // A server with SHOW ALL refuses a SHOW of a parameter it does not know, and
+                // counts it as a failed statement: ask it only for those it keeps outside the
+                // list. An older server answers an unknown one with nothing.
+                let wanted: &[&'static str] = if all.is_empty() {
+                    &SETTINGS
+                } else {
+                    &OUTSIDE_SHOW_ALL
+                };
+                let rest: Vec<&'static str> = wanted
+                    .iter()
+                    .filter(|s| !all.iter().any(|(n, _)| n.eq_ignore_ascii_case(s)))
+                    .copied()
+                    .collect();
+                on_ui(&weak, move |c, w| {
+                    c.monitor_settings_rest(w, target, all, rest)
+                });
+            }),
+        );
+    }
+
+    /// Read the settings in `rest` one at a time, then show them with those `found` so far.
+    fn monitor_settings_rest(
+        &self,
+        window: &AppWindow,
+        target: Target,
+        mut found: Vec<(String, String)>,
+        mut rest: Vec<&'static str>,
+    ) {
+        let Some(name) = rest.pop() else {
+            found.sort_by_key(|(n, _)| n.to_lowercase());
+            let rows: Vec<MonSetting> = found
+                .iter()
+                .filter(|(_, v)| !v.is_empty())
+                .map(|(name, value)| MonSetting {
+                    name: name.as_str().into(),
+                    value: readable(value).into(),
+                })
+                .collect();
+            let store = window.global::<MonitorStore>();
+            store.set_settings_note(if rows.is_empty() {
+                "The server answered no settings.".into()
+            } else {
+                SharedString::new()
+            });
+            store.set_settings(ModelRc::new(VecModel::from(rows)));
+            return;
+        };
+        let weak = window.as_weak();
+        self.backend.run(
+            target.clone(),
+            vec![format!("SHOW {name}")],
+            Box::new(move |result| {
+                // A parameter this server does not know is left out.
+                if let Some(value) = result
+                    .ok()
+                    .and_then(|r| r.last_result().cloned())
+                    .and_then(|r| r.rows.first().cloned())
+                    .and_then(|row| row.first().cloned().flatten())
+                {
+                    found.push((name.to_owned(), value));
+                }
+                on_ui(&weak, move |c, w| {
+                    c.monitor_settings_rest(w, target, found, rest)
                 });
             }),
         );
@@ -809,7 +1064,7 @@ impl Controller {
             let Some(m) = guard.as_mut() else {
                 return;
             };
-            if m.in_flight {
+            if m.in_flight || m.url.is_empty() {
                 return;
             }
             m.in_flight = true;
@@ -1077,9 +1332,15 @@ impl Controller {
         self.monitor_chart(window);
     }
 
-    /// Read the prepared transactions of the database the navigator points at.
+    /// Read the prepared transactions of the watched server: in the database the navigator
+    /// points at when it is on that server, else in the one its connection opens.
     pub(super) fn monitor_xacts(&self, window: &AppWindow) {
-        let Some((server, database)) = self.target.borrow().clone() else {
+        let watched = self.monitor.borrow().as_ref().map(|m| m.server);
+        let picked = match watched {
+            Some(server) => self.monitor_database(server).map(|db| (server, db)),
+            None => self.target.borrow().clone(),
+        };
+        let Some((server, database)) = picked else {
             window.set_mon_xacts_database("none".into());
             window.set_mon_xacts_note(
                 "Pick a database in the navigator to list its prepared transactions.".into(),
@@ -1178,7 +1439,13 @@ impl Controller {
     }
 
     pub(super) fn monitor_finish(&self, window: &AppWindow, sql: String) {
-        let Some((server, database)) = self.target.borrow().clone() else {
+        // The database the list was read from, so the transaction finished is the one shown.
+        let listed = self
+            .monitor
+            .borrow()
+            .as_ref()
+            .and_then(|m| m.xacts_db.clone());
+        let Some((server, database)) = listed.or_else(|| self.target.borrow().clone()) else {
             return;
         };
         let Some(target) = self.target_for(server, &database) else {

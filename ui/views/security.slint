@@ -279,6 +279,7 @@ export component SecurityView inherits Rectangle {
     callback select-role(int);
     callback new-role(string);
     callback drop-role();
+    callback rename-role();
     callback flag(int, bool);
     callback join(string);
     callback leave(string);
@@ -645,6 +646,21 @@ export component SecurityView inherits Rectangle {
                     }
 
                     Rectangle { }
+
+                    if !root.role-pseudo && root.roles-editable && !root.role-new && !root.role-dropped: VerticalLayout {
+                        alignment: center;
+
+                        AppButton {
+                            label: "Rename…";
+                            variant: "ghost";
+                            size: "sm";
+                            enabled: !root.applying;
+                            tooltip: "Rename the role on the server now; its grants follow it";
+                            clicked => {
+                                root.rename-role();
+                            }
+                        }
+                    }
 
                     if !root.role-pseudo && root.roles-editable: VerticalLayout {
                         alignment: center;
@@ -1359,7 +1375,7 @@ export component SecurityView inherits Rectangle {
                         }
 
                         Text {
-                            text: "USING filters reads, WITH CHECK validates writes. Changing the command, kind or name recreates the policy.";
+                            text: "USING filters reads, WITH CHECK validates writes. A new name renames the policy; a new command or kind recreates it.";
                             color: Theme.muted-fg;
                             font-size: Metrics.text-xs;
                             wrap: word-wrap;

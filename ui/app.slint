@@ -307,6 +307,7 @@ export component AppWindow inherits Window {
     callback sec-select-role(int);
     callback sec-new-role(string);
     callback sec-drop-role();
+    callback sec-rename-role();
     callback sec-flag(int, bool);
     callback sec-join(string);
     callback sec-leave(string);
@@ -1342,6 +1343,7 @@ export component AppWindow inherits Window {
                         select-role(i) => { root.sec-select-role(i); }
                         new-role(name) => { root.sec-new-role(name); }
                         drop-role => { root.sec-drop-role(); }
+                        rename-role => { root.sec-rename-role(); }
                         flag(i, on) => { root.sec-flag(i, on); }
                         join(r) => { root.sec-join(r); }
                         leave(r) => { root.sec-leave(r); }

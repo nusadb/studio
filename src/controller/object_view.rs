@@ -305,11 +305,17 @@ pub(super) fn creating(node: &Node) -> Vec<&'static str> {
             ObjectKind::Function => vec![action::NEW_FUNCTION],
             _ => Vec::new(),
         },
-        // NusaDB renames tables and materialized views; views and sequences have no RENAME yet.
+        // NusaDB renames tables, materialized views and (from 0.1.0-beta.25) views; a sequence
+        // keeps the name it was created with.
         Node::Object { kind, .. } if *kind == ObjectKind::Table => {
             vec![action::RENAME, action::DUPLICATE]
         },
-        Node::Object { kind, .. } if *kind == ObjectKind::MaterializedView => vec![action::RENAME],
+        Node::Object {
+            kind: ObjectKind::MaterializedView | ObjectKind::View,
+            ..
+        } => {
+            vec![action::RENAME]
+        },
         _ => Vec::new(),
     }
 }
@@ -348,6 +354,9 @@ pub(super) enum Prompt {
     NewDatabase(u32),
     NewSchema(u32, String),
     NewRole(u32, String),
+    /// `ALTER ROLE … RENAME TO` (0.1.0-beta.25 on), from the Security screen: server,
+    /// database, the role's name.
+    RenameRole(u32, String, String),
     RenameTable(Node),
     /// A query tab's title.
     RenameTab(u32),
@@ -491,12 +500,16 @@ impl Controller {
                         "",
                         "Rename",
                     );
-                } else if let Node::Object { name, .. } = node {
+                } else if let Node::Object { name, kind, .. } = node {
                     self.prompt_open(
                         window,
                         Prompt::RenameTable(node.clone()),
                         &format!("Rename {name}"),
-                        "Indexes, constraints, triggers and grants follow the table.",
+                        if *kind == ObjectKind::View {
+                            "Its grants follow the view; queries and views that name it do not."
+                        } else {
+                            "Indexes, constraints, triggers and grants follow the table."
+                        },
                         name,
                         "",
                         "Rename",
@@ -668,11 +681,48 @@ impl Controller {
         let weak = window.as_weak();
         let node = node.clone();
         let dropping = !statement.starts_with("TRUNCATE");
+        let statement = statement.to_owned();
         self.backend.run(
             target,
-            vec![statement.to_owned()],
+            vec![statement.clone()],
             Box::new(move |result| {
                 on_ui(&weak, move |c, w| {
+                    let refused = match &result {
+                        Ok(r) => r.failure().and_then(|f| match &f.outcome {
+                            StatementOutcome::Failed { code, message } => {
+                                Some((code.clone(), message.clone()))
+                            },
+                            StatementOutcome::Done { .. } => None,
+                        }),
+                        Err(_) => None,
+                    };
+                    // A table that others reference empties only with them: offer that, as a
+                    // second question that names it, instead of a dead end.
+                    if !dropping
+                        && !statement_cascades(&statement)
+                        && let Some((code, message)) = &refused
+                        && truncate_needs_cascade(code.as_deref(), message)
+                    {
+                        let cascade = format!("{statement} CASCADE");
+                        let shown = match &node {
+                            Node::Object { name, .. } => name.clone(),
+                            _ => String::new(),
+                        };
+                        c.ask(
+                            w,
+                            Pending::Destroy(node.clone(), cascade.clone()),
+                            &format!("Empty {shown} and the tables that reference it?"),
+                            &[
+                                message.clone(),
+                                "CASCADE also deletes every row of each table whose foreign key \
+                                 points at it, and of the tables that point at those."
+                                    .to_owned(),
+                                cascade,
+                            ],
+                            "Truncate all",
+                        );
+                        return;
+                    }
                     let failure = match &result {
                         Err(m) => Some(m.clone()),
                         Ok(r) => r.failure().map(|f| match &f.outcome {
@@ -718,14 +768,30 @@ impl Controller {
                         if w.get_data_page_id().as_str() == node.id() {
                             w.set_screen("workspace".into());
                         }
-                        c.refresh_tree(w);
                     } else if w.get_data_page_id().as_str() == node.id() {
                         c.load_data(w);
                     }
+                    // Row counts in the navigator are stale after a TRUNCATE too, of every table
+                    // a CASCADE emptied.
+                    c.refresh_tree(w);
                 });
             }),
         );
     }
+}
+
+/// Whether a TRUNCATE already says CASCADE.
+fn statement_cascades(statement: &str) -> bool {
+    statement
+        .trim_end()
+        .to_ascii_uppercase()
+        .ends_with(" CASCADE")
+}
+
+/// Whether a refused TRUNCATE failed only because another table references this one: `0A000`
+/// from 0.1.0-beta.26, `23503` before.
+fn truncate_needs_cascade(code: Option<&str>, message: &str) -> bool {
+    matches!(code, Some("0A000" | "23503")) && message.contains("referenc")
 }
 
 impl Controller {
@@ -926,7 +992,30 @@ impl Controller {
         }
         let with_rows = window.get_prompt_checked();
         let name = quote_ident(&value);
+        let renames_role = matches!(prompt, Prompt::RenameRole(..));
+        // A renamed object whose page is open: the page follows it to the new name.
+        let renamed = match &prompt {
+            Prompt::RenameTable(node @ Node::Object { .. }) => Some(node.clone()),
+            _ => None,
+        };
         let (server, database, statements, done) = match &prompt {
+            Prompt::RenameRole(server, database, old) => {
+                // Roles are kept in lower case, as the Security screen makes them.
+                let value = value.to_lowercase();
+                if value == *old {
+                    return self.prompt_cancel(window);
+                }
+                (
+                    *server,
+                    database.clone(),
+                    vec![format!(
+                        "ALTER ROLE {} RENAME TO {}",
+                        quote_ident(old),
+                        quote_ident(&value)
+                    )],
+                    format!("Renamed the role {old} to {value}"),
+                )
+            },
             Prompt::NewDatabase(server) => {
                 let Some(via) = self
                     .store
@@ -974,10 +1063,10 @@ impl Controller {
                     database.clone(),
                     vec![format!(
                         "ALTER {} {}.{} RENAME TO {name}",
-                        if *kind == ObjectKind::MaterializedView {
-                            "MATERIALIZED VIEW"
-                        } else {
-                            "TABLE"
+                        match kind {
+                            ObjectKind::MaterializedView => "MATERIALIZED VIEW",
+                            ObjectKind::View => "VIEW",
+                            _ => "TABLE",
                         },
                         quote_ident(schema),
                         quote_ident(old)
@@ -1039,6 +1128,8 @@ impl Controller {
         };
         // Unquoted names fold to lower case on the server.
         let new_name = value.to_lowercase();
+        // A renamed object keeps the name as typed: it is quoted.
+        let typed = value.clone();
         let weak = window.as_weak();
         let rollback = target.clone();
         let opened_txn = statements.first().is_some_and(|s| s == "BEGIN");
@@ -1085,6 +1176,29 @@ impl Controller {
                     c.prompt_cancel(w);
                     c.toast(w, &done, false);
                     c.refresh_tree(w);
+                    if renames_role {
+                        c.security_reload_as(w, &new_name);
+                    }
+                    if let Some(Node::Object {
+                        server,
+                        database,
+                        schema,
+                        kind,
+                        ..
+                    }) = renamed
+                        .as_ref()
+                        .filter(|old| c.page.borrow().as_ref().is_some_and(|p| p.id() == old.id()))
+                    {
+                        let now = Node::Object {
+                            server: *server,
+                            database: database.clone(),
+                            schema: schema.clone(),
+                            name: typed.clone(),
+                            kind: *kind,
+                        };
+                        let tab = w.get_data_tab().to_string();
+                        c.open_object(w, &now, &tab);
+                    }
                 });
             }),
         );
@@ -1102,6 +1216,24 @@ fn clashing_index(message: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_truncate_refused_for_a_reference_offers_cascade_once() {
+        let beta26 = "cannot truncate a table referenced in a foreign key constraint";
+        assert!(super::truncate_needs_cascade(Some("0A000"), beta26));
+        let older = "cannot truncate \"p\": table \"c\" references it";
+        assert!(super::truncate_needs_cascade(Some("23503"), older));
+        assert!(!super::truncate_needs_cascade(
+            Some("42501"),
+            "permission denied"
+        ));
+        assert!(!super::truncate_needs_cascade(
+            Some("0A000"),
+            "not supported here"
+        ));
+        assert!(super::statement_cascades("TRUNCATE \"p\" CASCADE"));
+        assert!(!super::statement_cascades("TRUNCATE \"p\""));
+    }
+
     #[test]
     fn an_index_a_constraint_owns_is_dropped_with_the_constraint() {
         use super::item_drop;

@@ -81,6 +81,24 @@ impl ObjectKind {
     }
 }
 
+/// A session of the server, as `nusadb_sessions` lists it (0.1.0-beta.25 on).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ServerSession {
+    pub pid: i64,
+    pub user: String,
+    pub database: String,
+    /// The client's address and port; empty for a session that did not come over the network.
+    pub client: String,
+    /// `active`, `idle`, `idle in transaction` or `idle in transaction (aborted)`.
+    pub state: String,
+    /// The running or last statement, as the server cut it.
+    pub query: String,
+    /// Seconds since that statement started.
+    pub query_secs: Option<f64>,
+    /// Seconds since the open transaction began; `None` outside one.
+    pub xact_secs: Option<f64>,
+}
+
 /// What the server says about itself.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ServerInfo {
@@ -362,6 +380,18 @@ pub trait Backend {
     fn cancel(&self, target: &Target);
     /// Close every session held for `server`.
     fn disconnect(&self, server: u32);
+    /// Every session of the server the role may see, read on a connection of its own so a
+    /// long statement of the user's does not hold it up. `None` when the server has no list
+    /// of its sessions (before 0.1.0-beta.25). Studio's own reading is left out.
+    fn server_sessions(&self, target: Target, reply: Reply<Option<Vec<ServerSession>>>) {
+        let _ = target;
+        reply(Ok(None));
+    }
+    /// Ask the server to stop the statement session `pid` runs, on that same side connection.
+    fn cancel_server_session(&self, target: Target, pid: i64, reply: Reply<bool>) {
+        let _ = (target, pid);
+        reply(Err("This server cannot cancel another session.".to_owned()));
+    }
 }
 
 impl<T: Backend + ?Sized> Backend for std::rc::Rc<T> {
@@ -413,6 +443,12 @@ impl<T: Backend + ?Sized> Backend for std::rc::Rc<T> {
     }
     fn disconnect(&self, server: u32) {
         (**self).disconnect(server);
+    }
+    fn server_sessions(&self, target: Target, reply: Reply<Option<Vec<ServerSession>>>) {
+        (**self).server_sessions(target, reply);
+    }
+    fn cancel_server_session(&self, target: Target, pid: i64, reply: Reply<bool>) {
+        (**self).cancel_server_session(target, pid, reply);
     }
 }
 

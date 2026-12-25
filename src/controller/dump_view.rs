@@ -8,9 +8,11 @@
 //! streamed per table into a temporary file by the ordinary export, so a big table is never
 //! held in memory, and the parts are joined at the end.
 //!
-//! Not in the dump: roles and grants (per server, and passwords live outside SQL). A function
-//! needs a server that gives its parameter types (0.1.0-beta.21 on) and shows its body (its
-//! owner or a superuser); otherwise the file says which one is missing.
+//! NusaDB keeps roles inside each database, so the dump carries them: the roles and their
+//! memberships before the tables, the table grants after them. Passwords live outside SQL (the
+//! server's `--auth-user`), and a role this one may not read is listed at the top instead. A
+//! function needs a server that gives its parameter types (0.1.0-beta.21 on) and shows its body
+//! (its owner or a superuser); otherwise the file says which one is missing.
 
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Write};
@@ -21,6 +23,7 @@ use slint::ComponentHandle;
 use super::{AppWindow, Controller, on_ui};
 use crate::backend::{DbObject, ObjectInfo, ObjectKind, quote_ident};
 use crate::ddl;
+use crate::security::{Security, export_script};
 use crate::tree::Node;
 
 /// A dump in progress.
@@ -29,6 +32,8 @@ pub(super) struct Dump {
     database: String,
     path: PathBuf,
     scope: String,
+    /// The schema exported, or `None` for the whole database.
+    schema: Option<String>,
     objects: Vec<DbObject>,
     infos: HashMap<usize, ObjectInfo>,
     waiting: usize,
@@ -37,6 +42,8 @@ pub(super) struct Dump {
     tables: Vec<usize>,
     next: usize,
     dir: PathBuf,
+    /// The roles and grants as read, once the server answered.
+    access: Option<Security>,
 }
 
 /// The order tables can be created and filled in: every table after those it references.
@@ -110,6 +117,22 @@ fn made_by_parent(objects: &[DbObject], infos: &HashMap<usize, ObjectInfo>) -> H
     out
 }
 
+impl Dump {
+    /// Count one answer in; when it was the last, put the tables in order and say so.
+    fn answered(&mut self) -> bool {
+        self.waiting -= 1;
+        if self.waiting > 0 {
+            return false;
+        }
+        let partitions = made_by_parent(&self.objects, &self.infos);
+        self.tables = dependency_order(&self.objects, &self.infos)
+            .into_iter()
+            .filter(|t| !partitions.contains(t))
+            .collect();
+        true
+    }
+}
+
 impl Controller {
     /// Start "Export as SQL…" for a database or schema node.
     pub(super) fn dump_start(&self, window: &AppWindow, node: &Node) {
@@ -174,12 +197,14 @@ impl Controller {
             return;
         }
         self.toast(window, &format!("Exporting {scope}…"), false);
-        let count = objects.len();
+        // One answer per object, and one for the roles and grants.
+        let count = objects.len() + 1;
         self.dump.replace(Some(Dump {
             server,
             database,
             path,
             scope,
+            schema: schema.clone(),
             objects: objects.clone(),
             infos: HashMap::new(),
             waiting: count,
@@ -187,7 +212,15 @@ impl Controller {
             tables: Vec::new(),
             next: 0,
             dir,
+            access: None,
         }));
+        let weak = window.as_weak();
+        self.backend.security(
+            target.clone(),
+            Box::new(move |result| {
+                on_ui(&weak, move |c, w| c.dump_access(w, result));
+            }),
+        );
         for (i, object) in objects.into_iter().enumerate() {
             let weak = window.as_weak();
             self.backend.describe(
@@ -235,17 +268,23 @@ impl Controller {
                 },
                 Err(e) => d.failed.push(format!("{}: {e}", d.objects[i].name)),
             }
-            d.waiting -= 1;
-            if d.waiting == 0 {
-                let partitions = made_by_parent(&d.objects, &d.infos);
-                d.tables = dependency_order(&d.objects, &d.infos)
-                    .into_iter()
-                    .filter(|t| !partitions.contains(t))
-                    .collect();
-                true
-            } else {
-                false
+            d.answered()
+        };
+        if ready {
+            self.dump_next_rows(window);
+        }
+    }
+
+    /// The roles and grants arrived (or could not be read).
+    fn dump_access(&self, window: &AppWindow, result: Result<Security, String>) {
+        let ready = {
+            let mut dump = self.dump.borrow_mut();
+            let Some(d) = dump.as_mut() else { return };
+            match result {
+                Ok(access) => d.access = Some(access),
+                Err(e) => d.failed.push(format!("roles and grants: {e}")),
             }
+            d.answered()
         };
         if ready {
             self.dump_next_rows(window);
@@ -327,16 +366,32 @@ impl Controller {
 /// Put the parts together in order; returns the number of rows written.
 fn write_dump(d: &Dump) -> std::io::Result<usize> {
     let mut out = std::io::BufWriter::new(std::fs::File::create(&d.path)?);
+    let schema = d.schema.as_deref();
+    let (roles, grants, notes) = d
+        .access
+        .as_ref()
+        .map(|a| export_script(a, schema))
+        .unwrap_or_default();
     writeln!(out, "-- {} exported by NusaDB Studio", d.scope)?;
     writeln!(
         out,
-        "-- Roles and grants are not included. Run in one transaction: on any error nothing is \
-         created."
+        "-- Passwords are not included: they come from the server's --auth-user list. Run in one \
+         transaction: on any error nothing is created."
     )?;
     for f in &d.failed {
         writeln!(out, "-- Not exported: {f}")?;
     }
+    for n in &notes {
+        writeln!(out, "-- Not exported: {n}")?;
+    }
     writeln!(out, "\nBEGIN;\n")?;
+    if !roles.is_empty() {
+        writeln!(out, "-- Roles of this database")?;
+        for r in &roles {
+            writeln!(out, "{r};")?;
+        }
+        writeln!(out)?;
+    }
     let mut schemas: Vec<&str> = d
         .objects
         .iter()
@@ -396,6 +451,12 @@ fn write_dump(d: &Dump) -> std::io::Result<usize> {
             if let Some(text) = ddl_of(i) {
                 writeln!(out, "\n{}", text.trim_end())?;
             }
+        }
+    }
+    if !grants.is_empty() {
+        writeln!(out, "\n-- Privileges")?;
+        for g in &grants {
+            writeln!(out, "{g};")?;
         }
     }
     writeln!(out, "\nCOMMIT;")?;

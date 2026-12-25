@@ -125,6 +125,9 @@ pub struct Snapshot {
     pub views: Vec<SnapView>,
     pub sequences: Vec<SnapSequence>,
     pub routines: Vec<SnapRoutine>,
+    /// Every schema of the database, an empty one too: a new database is the usual target of a
+    /// transfer and holds nothing yet.
+    pub schemas: Vec<String>,
 }
 
 /// A function or procedure, as the catalog gives it.
@@ -195,6 +198,7 @@ impl Snapshot {
             .chain(self.views.iter().map(|v| v.schema.as_str()))
             .chain(self.sequences.iter().map(|q| q.schema.as_str()))
             .chain(self.routines.iter().map(|r| r.schema.as_str()))
+            .chain(self.schemas.iter().map(String::as_str))
             .collect();
         set.into_iter().map(str::to_owned).collect()
     }
@@ -1319,6 +1323,21 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_schema_is_offered_so_a_new_database_can_take_a_transfer() {
+        let empty = Snapshot {
+            schemas: vec!["public".into(), "staging".into()],
+            ..Snapshot::default()
+        };
+        assert_eq!(empty.schemas(), ["public", "staging"]);
+        let busy = Snapshot {
+            tables: vec![table("a", vec![col("id", "integer", false)])],
+            schemas: vec!["public".into()],
+            ..Snapshot::default()
+        };
+        assert_eq!(busy.schemas(), ["public"]);
+    }
+
+    #[test]
     fn missing_extra_and_changed_objects_are_found() {
         let mut orders = table(
             "orders",
@@ -1348,6 +1367,7 @@ mod tests {
             }],
             sequences: vec![],
             routines: vec![],
+            schemas: vec![],
         };
         let target = Snapshot {
             tables: vec![
@@ -1364,6 +1384,7 @@ mod tests {
             views: vec![],
             sequences: vec![],
             routines: vec![],
+            schemas: vec![],
         };
         let d = diff(&source, "public", &target, "public");
         let has = |c: Change, kind: &str, obj: &str| {
@@ -1439,6 +1460,7 @@ mod tests {
             views: vec![],
             sequences: vec![seq.clone()],
             routines: vec![],
+            schemas: vec![],
         };
         let mut other = t;
         other.checks.clear();
@@ -1449,6 +1471,7 @@ mod tests {
             views: vec![],
             sequences: vec![seq2],
             routines: vec![],
+            schemas: vec![],
         };
         let sql = script(&diff(&s, "public", &target, "public"));
         assert!(
@@ -1475,6 +1498,7 @@ mod tests {
             }],
             sequences: vec![],
             routines: vec![],
+            schemas: vec![],
         };
         let mut t = s.clone();
         t.views[0].definition = "select id from a;".into();
